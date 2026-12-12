@@ -86,11 +86,11 @@ static const char *help_lines[] = {
     "  o      invert",
     "",
     "View:  h j k l  pan left / down / up / right",
-    "       d / f    zoom in / out",
-    "       s        original size (1:1)",
+    "       d / s    zoom in / out",
+    "       a        original size (1:1)",
     "       w / e    rotate left / right",
     "",
-    "a  undo last change      ]  show / hide top bar",
+    "r  undo last change      ]  show / hide top bar",
     "R  reload from disk      /  this help",
     "(any key or click closes the help)"
 };
@@ -551,9 +551,9 @@ void ui_init(void)
     keys.add('k', act_pan_up);      keys.add('j', act_pan_down);
     keys.add('w', act_rotate_left); keys.add('e', act_rotate_right);
     keys.add('R', act_reload);
-    keys.add('d', act_zoom_in);     keys.add('f', act_zoom_out);
-    keys.add('s', act_original);
-    keys.add('/', act_help);        keys.add('a', act_undo);
+    keys.add('d', act_zoom_in);     keys.add('s', act_zoom_out);
+    keys.add('a', act_original);
+    keys.add('/', act_help);        keys.add('r', act_undo);
     keys.add(']', act_toggle_bar);  keys.add(27, act_escape);
 
     {
