@@ -1,0 +1,54 @@
+#include <stdio.h>
+#include "dosint.h"
+#include "gfx.h"
+#include "ui.h"
+#include "xmem.h"
+
+extern unsigned _stklen = 16384U;       /* default 4 KB stack is tight for sprintf + deep calls */
+
+int main(void)
+{
+    int mx = 0, my = 0, mb = 0, lx, ly, k;
+
+    if (!xms_init()) {
+        printf("No XMS driver found.\n"
+               "In dosbox.conf set xms=true under [dos] and give DOSBox\n"
+               "extended memory with memsize=... under [dosbox].\n");
+        return 1;
+    }
+
+    if (!mouse_init()) { printf("Mouse driver not found.\n"); return 1; }
+    if (!gfx_init()) {
+        printf("VESA mode 101h (640x480, 256 colours) is not available.\n");
+        return 1;
+    }
+    mouse_set_range(SCR_W - 1, SCR_H - 1);
+    mouse_hide();
+    ui_init();
+    ui_draw();
+    mouse_read(&mx, &my, &mb);
+    cursor_draw(mx, my);
+    lx = mx; ly = my;
+
+    while (!ui_quit()) {
+        k = key_get();
+        if (k) ui_key(k);
+        mouse_read(&mx, &my, &mb);
+        ui_mouse(mx, my, mb);
+
+        if (ui_dirty) {                         /* whole screen is repainted */
+            ui_dirty = 0;
+            cursor_forget();
+            ui_draw();
+            cursor_draw(mx, my);
+            lx = mx; ly = my;
+        } else if (mx != lx || my != ly) {      /* only the cursor moved */
+            cursor_erase();
+            cursor_draw(mx, my);
+            lx = mx; ly = my;
+        }
+    }
+    ui_shutdown();
+    gfx_close();
+    return 0;
+}

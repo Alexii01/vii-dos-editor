@@ -1,0 +1,11 @@
+# Compilation artefacts
+*.obj
+*.exe
+*.venv/
+*.txt
+
+# Images
+*.png
+*.jpeg
+*.jpg
+*.bmp
