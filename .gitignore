@@ -1,4 +1,7 @@
 # Compilation artefacts
+obj/
+build/
+link.rsp
 *.obj
 *.exe
 *.venv/
@@ -9,3 +12,4 @@
 *.jpeg
 *.jpg
 *.bmp
+

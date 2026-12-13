@@ -1,8 +1,9 @@
 #include <stdio.h>
 #include "dosint.h"
+#include "xmem.h"
+#include "store.h"
 #include "gfx.h"
 #include "ui.h"
-#include "xmem.h"
 
 extern unsigned _stklen = 16384U;       /* default 4 KB stack is tight for sprintf + deep calls */
 
@@ -16,7 +17,6 @@ int main(void)
                "extended memory with memsize=... under [dosbox].\n");
         return 1;
     }
-
     if (!mouse_init()) { printf("Mouse driver not found.\n"); return 1; }
     if (!gfx_init()) {
         printf("VESA mode 101h (640x480, 256 colours) is not available.\n");
@@ -24,7 +24,11 @@ int main(void)
     }
     mouse_set_range(SCR_W - 1, SCR_H - 1);
     mouse_hide();
-    ui_init();
+    if (!ui_init()) {
+        gfx_close();
+        printf("Cannot start: %s\n", image_error);
+        return 1;
+    }
     ui_draw();
     mouse_read(&mx, &my, &mb);
     cursor_draw(mx, my);

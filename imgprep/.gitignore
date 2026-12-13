@@ -1,0 +1,4 @@
+obj/
+build/
+link.rsp
+*.obj
