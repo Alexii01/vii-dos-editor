@@ -9,6 +9,7 @@
 #include "indexed.h"
 #include "fx.h"
 #include "import.h"
+#include "ppmout.h"
 #include "keys.h"
 #include "menus.h"
 #include "topbar.h"
@@ -16,14 +17,13 @@
 #include "selector.h"
 #include "inputfld.h"
 #include "progress.h"
-#include "ppmout.h"
 #include "ui.h"
 
 #define PAN_STEP     32
 #define BRIGHT_STEP  16
-#define STATUS_Y     (SCR_H - CELL_H)
 #define NEW_W        300
 #define NEW_H        300
+
 #define EXPORT_NATIVE 0
 #define EXPORT_PPM    1
 
@@ -34,13 +34,14 @@ static Bitmap *img = 0;
 static Undo undo;
 static int  zoom = 0;                               /* -10..10, 0 = 1:1 */
 static long offx = 0, offy = 0;                     /* view offset in screen pixels */
+static int status_visible = 1;
 static int sel_mode = 0, has_sel = 0;
 static int sel_x0, sel_y0, sel_x1, sel_y1;          /* selection in image coordinates */
 static int dragging = 0, anch_x, anch_y, press_x, press_y, prev_btn = 0;
 static int quit_flag = 0;
+static int export_kind = EXPORT_NATIVE;
 static char status[64] = "";
 static char pending_path[16];
-static int export_kind = EXPORT_NATIVE;
 
 static ShortcutTable keys;
 static TopBar topbar;
@@ -52,18 +53,21 @@ static Progress progress;
 /* ---------- actions (declared first: the menus point at them) ---------- */
 static void act_menu_file(void);     static void act_menu_tools(void);
 static void act_import(void);        static void act_export(void);
-static void act_exit(void);          static void act_selection(void);
-static void act_select_all(void);    static void act_bright_up(void);
-static void act_bright_down(void);   static void act_contrast_up(void);
-static void act_contrast_down(void); static void act_invert(void);
+static void act_export_ppm(void);    static void act_exit(void);
+static void act_selection(void);     static void act_select_all(void);
+static void act_bright_up(void);     static void act_bright_down(void);
+static void act_contrast_up(void);   static void act_contrast_down(void);
+static void act_invert(void);        static void act_blur(void);
+static void act_flip_v(void);        static void act_flip_h(void);
+static void act_rot_sel_left(void);  static void act_rot_sel_right(void);
 static void act_pan_left(void);      static void act_pan_right(void);
 static void act_pan_up(void);        static void act_pan_down(void);
 static void act_zoom_in(void);       static void act_zoom_out(void);
-static void act_original(void);      static void act_help(void);
-static void act_undo(void);          static void act_toggle_bar(void);
+static void act_original(void);      static void act_fit(void);
+static void act_help(void);          static void act_undo(void);
+static void act_toggle_bar(void);    static void act_toggle_status(void);
 static void act_escape(void);        static void act_rotate_left(void);
 static void act_rotate_right(void);  static void act_reload(void);
-static void act_export_ppm(void);
 
 static MenuItem file_items[] = {
     { "Import",     "m", act_import },
@@ -78,10 +82,15 @@ static MenuItem tools_items[] = {
     { "Brightness down",    "U", act_bright_down },
     { "Contrast up",        "i", act_contrast_up },
     { "Contrast down",      "I", act_contrast_down },
-    { "Invert",             "o", act_invert }
+    { "Invert",             "o", act_invert },
+    { "Blur",               "b", act_blur },
+    { "Flip vertically",    "S", act_flip_v },
+    { "Flip horizontally",  "D", act_flip_h },
+    { "Turn pixels left",   "W", act_rot_sel_left },
+    { "Turn pixels right",  "E", act_rot_sel_right }
 };
-static Menu file_menu("File", file_items, 3);
-static Menu tools_menu("Tools", tools_items, 7);
+static Menu file_menu("File", file_items, 4);
+static Menu tools_menu("Tools", tools_items, 12);
 
 static const char *help_lines[] = {
     "Menus:   .  File      t  Tools",
@@ -95,15 +104,23 @@ static const char *help_lines[] = {
     "  u / U  brightness up / down",
     "  i / I  contrast up / down",
     "  o      invert",
+    "  b      blur",
+    "",
+    "Selection tools (no selection = whole image):",
+    "  W / E  flip vertically / horizontally",
+    "  S / D  turn the pixels left / right (needs a selection)",
     "",
     "View:  h j k l  pan left / down / up / right",
     "       d / s    zoom in / out",
     "       a        original size (1:1)",
-    "       w / e    rotate left / right",
+    "       f        fit the image to the screen",
+    "       w / e    rotate the image left / right",
     "",
-    "r  undo last change      ]  show / hide top bar",
-    "R  reload from disk      /  this help",
-    "(any key or click closes the help)"
+    "r  undo last change",
+    "R  reload from disk",
+    "]  show / hide top bar",
+    "\\  show / hide status bar",
+    "/  this help"
 };
 static const char *confirm_lines[] = { "File exists. Overwrite? (y/n)" };
 
@@ -122,6 +139,14 @@ static void begin_action(void)          /* every action closes open drop-downs f
     ui_dirty = 1;
 }
 
+static void show_result(int r)          /* result of an editing function of Bitmap */
+{
+    if (r < 0) set_status(image_error);
+    else if (r == 0) set_status("Nothing changed");
+    else if (r == 2) set_status("Applied (not enough memory for undo)");
+    else set_status("Applied");
+}
+
 /* ---------- view ---------- */
 
 static int zfactor(void) { return zoom >= 0 ? zoom + 1 : 1 - zoom; }
@@ -132,8 +157,10 @@ static long scaled(int n)
     return zoom >= 0 ? (long)n * f : ((long)n + f - 1) / f;
 }
 
-static int vp_top(void) { return topbar.visible ? CELL_H : 0; }
-static int vp_h(void)   { return STATUS_Y - vp_top(); }
+static int vp_top(void)   { return topbar.visible ? CELL_H : 0; }
+static int status_h(void) { return status_visible ? CELL_H : 0; }
+static int status_y(void) { return SCR_H - status_h(); }
+static int vp_h(void)     { return SCR_H - status_h() - vp_top(); }
 
 static void view_clamp(void)
 {
@@ -288,7 +315,7 @@ static void draw_status(void)
     l = strlen(buf);
     while (l < COLS) buf[l++] = ' ';                /* pad: opaque text replaces the old fill */
     buf[l] = 0;
-    gfx_text(0, STATUS_Y, buf, c_black, c_lgray);
+    gfx_text(0, status_y(), buf, c_black, c_lgray);
 }
 
 void ui_draw(void)
@@ -297,10 +324,22 @@ void ui_draw(void)
     draw_canvas();
     draw_selection();
     topbar.draw();
-    draw_status();
+    if (status_visible) draw_status();
     if (selector.visible) selector.draw();
     if (input.visible) input.draw();
     if (confirm.visible) confirm.draw();
+}
+
+/* ---------- selection that follows the image ---------- */
+
+/* ow, oh = size of the image before it was turned */
+static void sel_follow(int clockwise, int ow, int oh)
+{
+    int a, b, c, d;
+    if (!has_sel) return;
+    if (clockwise) { a = oh - 1 - sel_y1; c = oh - 1 - sel_y0; b = sel_x0;          d = sel_x1; }
+    else           { a = sel_y0;          c = sel_y1;          b = ow - 1 - sel_x1; d = ow - 1 - sel_x0; }
+    sel_x0 = a; sel_y0 = b; sel_x1 = c; sel_y1 = d;
 }
 
 /* ---------- bitmaps ---------- */
@@ -428,6 +467,22 @@ static void cap_reload(int k)
     if (r == SEL_PICKED && choice == 1) do_reload();
 }
 
+/* the help scrolls with the cursor keys; any other key closes it */
+static void cap_help(int k)
+{
+    ui_dirty = 1;
+    if (help.scrollable()) {
+        if (k == 0x148) { help.scroll(-1);    return; }     /* Up */
+        if (k == 0x150) { help.scroll(1);     return; }     /* Down */
+        if (k == 0x149) { help.scroll(-10);   return; }     /* PgUp */
+        if (k == 0x151) { help.scroll(10);    return; }     /* PgDn */
+        if (k == 0x147) { help.scroll(-1000); return; }     /* Home */
+        if (k == 0x14F) { help.scroll(1000);  return; }     /* End */
+    }
+    help.hide();
+    keys.clear_capture();
+}
+
 /* ---------- action implementations ---------- */
 
 static void act_menu_file(void)  { topbar.toggle(0); ui_dirty = 1; }
@@ -481,15 +536,19 @@ static void act_select_all(void)
     set_status("Whole image selected");
 }
 
+/* the area an effect works on: the selection, or the whole image */
+static void work_area(int *x0, int *y0, int *x1, int *y1)
+{
+    if (has_sel) { *x0 = sel_x0; *y0 = sel_y0; *x1 = sel_x1; *y1 = sel_y1; }
+    else         { *x0 = 0; *y0 = 0; *x1 = img->w - 1; *y1 = img->h - 1; }
+}
+
 static void do_effect(const Effect *fx, int param)
 {
-    int x0 = 0, y0 = 0, x1 = img->w - 1, y1 = img->h - 1, r;
+    int x0, y0, x1, y1;
     begin_action();
-    if (has_sel) { x0 = sel_x0; y0 = sel_y0; x1 = sel_x1; y1 = sel_y1; }
-    r = img->apply(fx, param, x0, y0, x1, y1, undo);
-    if (r == 0) set_status("Nothing changed");
-    else if (r == 2) set_status("Applied (not enough memory for undo)");
-    else set_status("Applied");
+    work_area(&x0, &y0, &x1, &y1);
+    show_result(img->apply(fx, param, x0, y0, x1, y1, undo, &progress));
 }
 
 static void act_bright_up(void)     { do_effect(&fx_bright, BRIGHT_STEP); }
@@ -497,6 +556,33 @@ static void act_bright_down(void)   { do_effect(&fx_bright, -BRIGHT_STEP); }
 static void act_contrast_up(void)   { do_effect(&fx_contrast, 1); }
 static void act_contrast_down(void) { do_effect(&fx_contrast, -1); }
 static void act_invert(void)        { do_effect(&fx_invert, 0); }
+static void act_blur(void)          { do_effect(&fx_blur, 0); }
+
+static void do_flip(int vertical)
+{
+    int x0, y0, x1, y1;
+    begin_action();
+    work_area(&x0, &y0, &x1, &y1);
+    show_result(img->flip(vertical, x0, y0, x1, y1, undo, &progress));
+}
+
+static void act_flip_v(void) { do_flip(1); }
+static void act_flip_h(void) { do_flip(0); }
+
+static void do_rotate_sel(int clockwise)
+{
+    int r, nx0, ny0, nx1, ny1;
+    begin_action();
+    if (!has_sel) { set_status("Select an area first (g, or G for the whole image)"); return; }
+    r = img->rotate_sel(clockwise, sel_x0, sel_y0, sel_x1, sel_y1, undo, &progress,
+                        &nx0, &ny0, &nx1, &ny1);
+    if (r < 0) { set_status(image_error); return; }
+    sel_x0 = nx0; sel_y0 = ny0; sel_x1 = nx1; sel_y1 = ny1;     /* the turned block is selected */
+    set_status(clockwise ? "Pixels turned right" : "Pixels turned left");
+}
+
+static void act_rot_sel_left(void)  { do_rotate_sel(0); }
+static void act_rot_sel_right(void) { do_rotate_sel(1); }
 
 static void pan(int dx, int dy)
 {
@@ -515,37 +601,56 @@ static void act_zoom_in(void)   { begin_action(); do_zoom(1); }
 static void act_zoom_out(void)  { begin_action(); do_zoom(-1); }
 static void act_original(void)  { begin_action(); zoom = 0; offx = offy = 0; view_clamp(); }
 
+/* the largest zoom step at which the whole image is visible (small images are enlarged) */
+static void act_fit(void)
+{
+    int z;
+    begin_action();
+    for (z = 10; z >= -10; z--) {
+        zoom = z;
+        if (scaled(img->w) <= SCR_W && scaled(img->h) <= vp_h()) break;
+    }
+    if (z < -10) zoom = -10;
+    offx = offy = 0;
+    view_clamp();
+}
+
 static void act_help(void)
 {
     begin_action();
     help.show("Keyboard shortcuts", help_lines,
               sizeof(help_lines) / sizeof(help_lines[0]), 1);
-    keys.block_next(1);             /* the key that closes the help is swallowed */
+    keys.set_capture(cap_help);
 }
 
 static void act_undo(void)
 {
-    int ow = img->w, oh = img->h, r;
+    int ow = img->w, oh = img->h, r, rot = undo.valid ? undo.rot : 0;
     begin_action();
-    r = undo_apply(*img, undo);
+    r = undo_apply(*img, undo, &progress);
     if (r < 0) { set_status(image_error); return; }
     if (r == 0) { set_status("Nothing to undo"); return; }
-    if (img->w != ow || img->h != oh) { has_sel = 0; dragging = 0; view_clamp(); }
+    if (rot) {                                      /* a rotation was undone: the selection turns back too */
+        sel_follow(rot < 0, ow, oh);
+        dragging = 0;
+        view_clamp();
+    }
     set_status("Undone");
 }
 
 static void do_rotate(int clockwise)
 {
-    int ok;
+    int ok, ow = img->w, oh = img->h;
     begin_action();
-    ok = img->rotate(clockwise);
-    if (!ok && undo.valid) {                        /* free the undo backup and try again */
+    ok = img->rotate(clockwise, &progress);
+    if (!ok && undo.valid && strcmp(image_error, "Cancelled") != 0) {   /* free the undo backup and try again */
         undo_clear(undo);
-        ok = img->rotate(clockwise);
+        ok = img->rotate(clockwise, &progress);
     }
     if (!ok) { set_status(image_error); return; }
     undo_set_rotation(undo, clockwise);             /* 'r' turns it back */
-    has_sel = 0; dragging = 0;                      /* selection coordinates no longer fit */
+    sel_follow(clockwise, ow, oh);                  /* the selection turns with the image */
+    dragging = 0;
     view_clamp();
     set_status(clockwise ? "Rotated right" : "Rotated left");
 }
@@ -570,6 +675,13 @@ static void act_toggle_bar(void)
     view_clamp();
 }
 
+static void act_toggle_status(void)
+{
+    begin_action();
+    status_visible = !status_visible;
+    view_clamp();
+}
+
 static void act_escape(void)
 {
     if (topbar.open_menu()) { begin_action(); return; }
@@ -578,7 +690,7 @@ static void act_escape(void)
     set_status("Selection cleared");
 }
 
-/* ---------- menu hook: m , q only work while the File menu is open ---------- */
+/* ---------- menu hook: m , p q only work while the File menu is open ---------- */
 
 static void file_hook(Menu *, int is_open)
 {
@@ -604,20 +716,23 @@ int ui_init(void)
     topbar.add(&tools_menu);
 
     keys.add('.', act_menu_file);   keys.add('t', act_menu_tools);
-    keys.add('m', noop);            keys.add(',', noop);            keys.add('q', noop);
-    keys.add('p', noop);
+    keys.add('m', noop);            keys.add(',', noop);
+    keys.add('p', noop);            keys.add('q', noop);
     keys.add('g', act_selection);   keys.add('G', act_select_all);
     keys.add('u', act_bright_up);   keys.add('U', act_bright_down);
     keys.add('i', act_contrast_up); keys.add('I', act_contrast_down);
-    keys.add('o', act_invert);
+    keys.add('o', act_invert);      keys.add('b', act_blur);
+    keys.add('S', act_flip_v);      keys.add('D', act_flip_h);
+    keys.add('W', act_rot_sel_left); keys.add('E', act_rot_sel_right);
     keys.add('h', act_pan_left);    keys.add('l', act_pan_right);
     keys.add('k', act_pan_up);      keys.add('j', act_pan_down);
     keys.add('d', act_zoom_in);     keys.add('s', act_zoom_out);
-    keys.add('a', act_original);
+    keys.add('a', act_original);    keys.add('f', act_fit);
     keys.add('w', act_rotate_left); keys.add('e', act_rotate_right);
     keys.add('/', act_help);        keys.add('r', act_undo);
     keys.add('R', act_reload);
-    keys.add(']', act_toggle_bar);  keys.add(27, act_escape);
+    keys.add(']', act_toggle_bar);  keys.add('\\', act_toggle_status);
+    keys.add(27, act_escape);
 
     sprintf(m, "Press / for help | XMS free: %u KB", xms_free_kb());
     set_status(m);
@@ -635,11 +750,7 @@ int ui_quit(void) { return quit_flag; }
 
 void ui_key(int key)
 {
-    int r = keys.dispatch(key);
-    if (r == DISP_BLOCKED && help.visible) {        /* the swallowed key closes the help */
-        help.hide();
-        ui_dirty = 1;
-    }
+    keys.dispatch(key);
 }
 
 void ui_mouse(int x, int y, int buttons)
@@ -653,14 +764,14 @@ void ui_mouse(int x, int y, int buttons)
     prev_btn = buttons;
 
     if (help.visible) {                             /* any mouse button closes the help */
-        if (any_pressed) { help.hide(); keys.clear_block(); ui_dirty = 1; }
+        if (any_pressed) { help.hide(); keys.clear_capture(); ui_dirty = 1; }
         return;
     }
     if (selector.visible || input.visible || confirm.visible) return;
 
     if (pressed) {
         if (topbar.click(x, y)) { ui_dirty = 1; return; }
-        if (sel_mode && y >= vp_top() && y < STATUS_Y) {
+        if (sel_mode && y >= vp_top() && y < status_y()) {
             screen_to_image(x, y, &anch_x, &anch_y);
             press_x = x; press_y = y;
             dragging = 1; has_sel = 1;

@@ -10,17 +10,20 @@ Indexed::Indexed() : Bitmap(1)
 {
     ncolors = 0;
     memset(pal, 0, sizeof(pal));
+    ncache = 0;
+    nvalid = 0;
 }
 
 Indexed::~Indexed()
 {
+    if (ncache) farfree(ncache);
 }
 
 int Indexed::create(int w_, int h_)
 {
     int i;
     if (!alloc(w_, h_)) return 0;
-    ncolors = 240;                      /* grey ramp; the remaining slots are for the UI */
+    ncolors = 240;                      /* grey ramp */
     for (i = 0; i < 240; i++)
         pal[i][0] = pal[i][1] = pal[i][2] = (unsigned char)((long)i * 255 / 239);
     if (!store_fill(handle, 0UL, 239, (unsigned long)w * h)) {      /* white */
@@ -84,15 +87,52 @@ int Indexed::nearest(int r, int g, int b, int prefer)
 
 /* the effect's table is applied to the palette; every index then maps to the
    palette entry nearest to the new colour */
-int Indexed::apply(const Effect *fx, int param, int x0, int y0, int x1, int y1, Undo &u)
+void Indexed::build_table(const Effect *fx, int param, unsigned char far *table)
 {
-    unsigned char lut[256], remap[256];
+    unsigned char lut[256];
     int i;
     fx->build(param, lut);
-    for (i = 0; i < 256; i++) remap[i] = (unsigned char)i;
+    for (i = 0; i < 256; i++) table[i] = (unsigned char)i;
     for (i = 0; i < ncolors; i++)
-        remap[i] = (unsigned char)nearest(lut[pal[i][0]], lut[pal[i][1]], lut[pal[i][2]], i);
-    return apply_table(remap, x0, y0, x1, y1, u);
+        table[i] = (unsigned char)nearest(lut[pal[i][0]], lut[pal[i][1]], lut[pal[i][2]], i);
+}
+
+/* the average colour of the 3x3 neighbourhood, mapped to the nearest palette entry.
+   Averages are rounded to 5 bits per channel and the answers are cached. */
+void Indexed::blur_row(const unsigned char far *a, const unsigned char far *c,
+                       const unsigned char far *b, unsigned char far *out, int n)
+{
+    const unsigned char far *row[3];
+    int i, r, k, sr, sg, sb, key;
+    unsigned char p;
+
+    if (!ncache) {
+        ncache = (unsigned char far *)farmalloc(32768UL + 4096UL);
+        if (ncache) {
+            nvalid = ncache + 32768U;
+            memset(nvalid, 0, 4096);
+        }
+    }
+    if (!ncache) {                                  /* no memory: leave the pixels alone */
+        for (i = 0; i < n; i++) out[i] = c[i + 1];
+        return;
+    }
+    row[0] = a; row[1] = c; row[2] = b;
+    for (i = 0; i < n; i++) {
+        sr = sg = sb = 0;
+        for (r = 0; r < 3; r++)
+            for (k = 0; k < 3; k++) {
+                p = row[r][i + k];
+                sr += pal[p][0]; sg += pal[p][1]; sb += pal[p][2];
+            }
+        sr = (sr + 4) / 9; sg = (sg + 4) / 9; sb = (sb + 4) / 9;
+        key = ((sr >> 3) << 10) | ((sg >> 3) << 5) | (sb >> 3);
+        if (!(nvalid[key >> 3] & (1 << (key & 7)))) {
+            ncache[key] = (unsigned char)nearest((sr & 0xF8) | 4, (sg & 0xF8) | 4, (sb & 0xF8) | 4, 0);
+            nvalid[key >> 3] |= (unsigned char)(1 << (key & 7));
+        }
+        out[i] = ncache[key];
+    }
 }
 
 /* 8-bit uncompressed BMP, bottom-up */

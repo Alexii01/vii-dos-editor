@@ -2,9 +2,11 @@
 #define STORE_H
 
 /* Pixel storage in extended memory plus the operations that do not care what a
-   pixel means: rectangles, rotation, undo. Pixels are bpp bytes each. */
+   pixel means: rectangles, rotation, flips, undo. Pixels are bpp bytes each. */
 
 extern const char *image_error;         /* reason of the last failure */
+
+#define STORE_TILE 64                   /* rotation tile size; callers cut big rotations into bands of this height */
 
 unsigned store_alloc(unsigned long bytes);          /* XMS handle, 0 = failed */
 void     store_free(unsigned handle);
@@ -21,8 +23,14 @@ int  store_rect_changes(unsigned handle, int iw, int bpp, int x0, int y0, int w,
 void store_remap_rect(unsigned handle, int iw, int bpp, int x0, int y0, int w, int ht,
                       const unsigned char far *table);
 
-/* returns a new block holding the rotated image (width and height swapped), 0 = failed */
-unsigned store_rotate(unsigned src, int w, int ht, int bpp, int clockwise);
+/* Turns the bw x bh block at (sx,sy) of src (image width sw) by 90 degrees and writes it
+   into dst (a dw x dh image) with the top-left corner of the turned block at (dx,dy).
+   What falls outside dst is clipped. */
+int  store_rotate_block(unsigned src, int sw, int sx, int sy, int bw, int bh,
+                        unsigned dst, int dw, int dh, int dx, int dy, int bpp, int clockwise);
+
+int  store_swap_rows(unsigned handle, int iw, int bpp, int x0, int ya, int yb, int w);
+int  store_reverse_row(unsigned handle, int iw, int bpp, int x0, int y, int w);
 
 /* what the last action changed: a backup of a rectangle, or "I was a rotation" */
 struct Undo {
@@ -34,7 +42,10 @@ struct Undo {
 void undo_init(Undo &u);
 void undo_clear(Undo &u);
 void undo_set_rotation(Undo &u, int clockwise);
-int  store_backup_rect(Undo &u, unsigned src, int iw, int bpp, int x0, int y0, int w, int ht);
+
+/* the backup is made row by row so that callers can show progress; valid is set by the caller */
+int  store_backup_alloc(Undo &u, int x0, int y0, int w, int ht, int bpp);
+int  store_backup_row(const Undo &u, unsigned src, int iw, int bpp, int row);
 void store_restore_rect(const Undo &u, unsigned dst, int iw, int bpp);
 
 #endif

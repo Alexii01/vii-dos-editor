@@ -4,6 +4,7 @@
 #include "le.h"
 #include "pix.h"
 #include "progress.h"
+#include "blur.h"
 #include "rgb.h"
 
 Rgb::Rgb() : Bitmap(3)
@@ -38,11 +39,20 @@ int Rgb::get_rgb(int x, int y, int n, unsigned char far *dst)
 }
 
 /* the effect's table is applied to every byte of every pixel: exact, no palette involved */
-int Rgb::apply(const Effect *fx, int param, int x0, int y0, int x1, int y1, Undo &u)
+void Rgb::build_table(const Effect *fx, int param, unsigned char far *table)
 {
-    unsigned char lut[256];
-    fx->build(param, lut);
-    return apply_table(lut, x0, y0, x1, y1, u);
+    fx->build(param, table);
+}
+
+/* every channel is the average of its 3x3 neighbours: column sums first, then three of them */
+void Rgb::blur_row(const unsigned char far *a, const unsigned char far *c,
+                   const unsigned char far *b, unsigned char far *out, int n)
+{
+    static unsigned col[(BLUR_K + 2) * 3];
+    int j, m = (n + 2) * 3;
+    for (j = 0; j < m; j++) col[j] = a[j] + c[j] + b[j];
+    m = n * 3;
+    for (j = 0; j < m; j++) out[j] = (unsigned char)((col[j] + col[j + 3] + col[j + 6] + 4) / 9);
 }
 
 /* 24-bit uncompressed BMP, bottom-up, BGR */

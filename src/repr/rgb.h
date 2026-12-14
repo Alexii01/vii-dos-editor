@@ -15,8 +15,10 @@ public:
     virtual void prepare_display();
     virtual int  read_row(int x, int y, int n, int step, unsigned far *dst);
     virtual int  get_rgb(int x, int y, int n, unsigned char far *dst);
-    virtual int  apply(const Effect *fx, int param, int x0, int y0, int x1, int y1, Undo &u);
     virtual int  save(const char *path, Progress *pg);
+    virtual void build_table(const Effect *fx, int param, unsigned char far *table);
+    virtual void blur_row(const unsigned char far *a, const unsigned char far *c,
+                          const unsigned char far *b, unsigned char far *out, int n);
 };
 
 #endif
