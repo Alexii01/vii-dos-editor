@@ -19,7 +19,9 @@ int main(void)
     }
     if (!mouse_init()) { printf("Mouse driver not found.\n"); return 1; }
     if (!gfx_init()) {
-        printf("VESA mode 101h (640x480, 256 colours) is not available.\n");
+      printf("VESA mode 111h (640x480, 65536 colours) is not available.\n"
+              "In dosbox.conf try machine=svga_s3 under [dosbox] and, if your\n"
+              "DOSBox has the option, vmemsize=2 (video memory in MB).\n");
         return 1;
     }
     mouse_set_range(SCR_W - 1, SCR_H - 1);

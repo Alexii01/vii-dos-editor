@@ -15,7 +15,8 @@ public:
 
     virtual const char *ext();
     virtual void prepare_display();
-    virtual int  read_row(int x, int y, int n, unsigned char far *dst);
+    virtual int  read_row(int x, int y, int n, int step, unsigned far *dst);
+    virtual int  get_rgb(int x, int y, int n, unsigned char far *dst);
     virtual int  apply(const Effect *fx, int param, int x0, int y0, int x1, int y1, Undo &u);
     virtual int  save(const char *path, Progress *pg);
 

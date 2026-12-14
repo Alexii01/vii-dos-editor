@@ -3,20 +3,22 @@
 # the folder with C0L.OBJ and CL.LIB (the same folder as in your -L option)
 LIBDIR = D:\TC\LIB
 
-CFLAGS = -ml -Isrc;src\ui;src\repr;src\repr\fx;src\import
+CFLAGS = -ml -Isrc;src\ui;src\repr;src\repr\fx;src\import;src\export
 
 HDRS = src\gfx.h src\dosint.h src\xmem.h src\compat.h \
        src\ui\ui.h src\ui\keys.h src\ui\menus.h src\ui\topbar.h src\ui\popup.h \
        src\ui\selector.h src\ui\inputfld.h src\ui\progress.h \
        src\repr\store.h src\repr\bitmap.h src\repr\indexed.h src\repr\le.h \
-       src\repr\fx\fx.h src\import\import.h src\import\bmp.h
+       src\repr\fx\fx.h src\import\import.h src\import\bmp.h \
+	   src\pix.h src\repr\rgb.h src\import\ppm.h src\export\ppmout.h
 
 OBJS = obj\main.obj obj\gfx.obj obj\mem.obj \
        obj\ui.obj obj\keys.obj obj\menus.obj obj\topbar.obj obj\popup.obj \
        obj\selector.obj obj\inputfld.obj obj\progress.obj \
        obj\store.obj obj\bitmap.obj obj\indexed.obj \
        obj\bright.obj obj\contrast.obj obj\invert.obj \
-       obj\import.obj obj\bmp.obj
+       obj\import.obj obj\bmp.obj obj\pix.obj obj\rgb.obj \
+	   obj\ppm.obj obj\ppmout.obj
 
 build\editor.exe: $(OBJS)
     echo $(LIBDIR)\c0l.obj+> link.rsp
@@ -38,6 +40,10 @@ build\editor.exe: $(OBJS)
     echo obj\contrast.obj+>> link.rsp
     echo obj\invert.obj+>> link.rsp
     echo obj\import.obj+>> link.rsp
+	echo obj\pix.obj+>> link.rsp
+    echo obj\rgb.obj+>> link.rsp
+	echo obj\ppm.obj+>> link.rsp
+    echo obj\ppmout.obj+>> link.rsp
     echo obj\bmp.obj>> link.rsp
     echo build\editor.exe>> link.rsp
     echo nul>> link.rsp
@@ -133,6 +139,24 @@ obj\import.obj: src\import\import.cpp $(HDRS)
     tcc -c $(CFLAGS) src\import\import.cpp
     copy import.obj obj > nul
     del import.obj
+
+obj\pix.obj: src\pix.asm
+    tasm /ml src\pix.asm,obj\pix.obj
+
+obj\rgb.obj: src\repr\rgb.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\repr\rgb.cpp
+    copy rgb.obj obj > nul
+    del rgb.obj
+
+obj\ppm.obj: src\import\ppm.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\import\ppm.cpp
+    copy ppm.obj obj > nul
+    del ppm.obj
+
+obj\ppmout.obj: src\export\ppmout.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\export\ppmout.cpp
+    copy ppmout.obj obj > nul
+    del ppmout.obj
 
 obj\bmp.obj: src\import\bmp.cpp $(HDRS)
     tcc -c $(CFLAGS) src\import\bmp.cpp

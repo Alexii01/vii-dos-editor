@@ -100,15 +100,34 @@ def write_bmp(path: Path, size, palette, pixels: bytes) -> None:
         out += pixels[y * w:(y + 1) * w] + pad
     path.write_bytes(out)
 
+def write_bmp24(path: Path, img: Image.Image) -> None:
+    """24-bit BMP, no palette, no quantization."""
+    w, h = img.size
+    rowbytes = (w * 3 + 3) & ~3
+    pad = bytes(rowbytes - w * 3)
+    raw = img.tobytes()                         # R,G,B per pixel, top-down
+    out = bytearray()
+    out += b"BM" + struct.pack("<IHHI", 54 + rowbytes * h, 0, 0, 54)
+    out += struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, rowbytes * h, 2835, 2835, 0, 0)
+    for y in range(h - 1, -1, -1):              # bottom-up
+        row = bytearray(raw[y * w * 3:(y + 1) * w * 3])
+        row[0::3], row[2::3] = row[2::3], row[0::3]     # RGB -> BGR
+        out += row + pad
+    path.write_bytes(out)
 
 def convert(src: Path, dst: Path, args) -> str:
     """Converts one image and returns a one-line report."""
     original = load_rgb(src)
     img = fit(original, args.max[0], args.max[1], args.upscale)
-    size, palette, pixels = quantize(img, args.colors, not args.no_dither)
-    write_bmp(dst, size, palette, pixels)
+    if args.truecolor:
+        write_bmp24(dst, img)
+        size, colours = img.size, "true colour"
+    else:
+        size, palette, pixels = quantize(img, args.colors, not args.no_dither)
+        write_bmp(dst, size, palette, pixels)
+        colours = f"{len(palette)} colours"
     note = "" if size == original.size else f" (scaled from {original.size[0]}x{original.size[1]})"
-    return f"{src.name} -> {dst.name}: {size[0]}x{size[1]}{note}, {len(palette)} colours, {dst.stat().st_size} bytes"
+    return f"{src.name} -> {dst.name}: {size[0]}x{size[1]}{note}, {colours}, {dst.stat().st_size} bytes"
 
 
 def main() -> None:
@@ -120,6 +139,8 @@ def main() -> None:
                     help="largest allowed size (default 320x240)")
     ap.add_argument("--colors", type=int, default=240,
                     help="palette size, 2..256 (default 240, leaves slots free for the UI)")
+    ap.add_argument("--truecolor", action="store_true",
+                    help="write a 24-bit BMP (no palette, no quantization)")
     ap.add_argument("--no-dither", action="store_true", help="flat colours, no dithering")
     ap.add_argument("--upscale", action="store_true", help="also enlarge images that are smaller")
     args = ap.parse_args()

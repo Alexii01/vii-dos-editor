@@ -1,6 +1,17 @@
 #include <string.h>
 #include <ctype.h>
 #include "bitmap.h"
+#include "alloc.h"
+
+#define RAWBUF_SIZE 21200u      /* (640-1)*11+1 source pixels of 3 bytes, plus slack */
+
+unsigned char far *bm_rawbuf(void)
+{
+    static unsigned char far *buf = 0;
+    if (!buf) buf = (unsigned char far *)farmalloc((unsigned long)RAWBUF_SIZE);
+    if (!buf) image_error = "Not enough memory";
+    return buf;
+}
 
 Bitmap::Bitmap(int bytes_per_pixel)
 {

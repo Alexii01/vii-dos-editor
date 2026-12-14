@@ -5,26 +5,23 @@
 #include "dosint.h"
 #include "gfx.h"
 
-unsigned char c_white, c_black, c_lgray, c_dgray, c_blue, c_yellow, c_red;
-
-#define UI_N 7
-static const unsigned char ui_rgb[UI_N][3] = {
-    {255,255,255}, {0,0,0}, {192,192,192}, {128,128,128}, {0,0,128}, {255,255,0}, {200,0,0}
-};
-static unsigned char *ui_idx[UI_N] = {
-    &c_white, &c_black, &c_lgray, &c_dgray, &c_blue, &c_yellow, &c_red
-};
+unsigned c_white, c_black, c_lgray, c_dgray, c_blue, c_yellow, c_red;
 
 static unsigned char far *vram = (unsigned char far *)MK_FP(0xA000, 0);
 static unsigned char far *font = 0;
 static int cur_bank = -1, bank_step = 1;
-static unsigned char linebuf[SCR_W];
-static unsigned char dac[768];
-static unsigned char full[256][3];
+static unsigned pitch = SCR_W * 2;              /* bytes per scanline, read from the VBE mode info */
+static unsigned linebuf[SCR_W];
+static unsigned fillrow[SCR_W];                 /* one row of the last fill colour */
+static unsigned fillcolor = 0;
+static int fillok = 0;
 static unsigned char vbe_info[256];
 
+#define OFF(x, y) ((unsigned long)(y) * pitch + (unsigned long)(x) * 2UL)
+
 /* ---------- banked video memory ----------
-   A 640-byte scanline can straddle a 64 KB bank border, so every access is split there. */
+   Pixels are 2 bytes and bank borders are multiples of 64 KB, so a pixel never
+   straddles one; a run of pixels is split where it crosses the border. */
 
 static void set_bank(int b)
 {
@@ -62,34 +59,39 @@ static void vram_read(unsigned long off, unsigned char far *dst, int n)
     }
 }
 
-static void vram_fill(unsigned long off, int color, int n)
-{
-    unsigned long room;
-    unsigned lo, chunk;
-    while (n > 0) {
-        lo = (unsigned)(off & 0xFFFFUL);
-        room = 65536UL - lo;
-        chunk = (room < (unsigned long)n) ? (unsigned)room : (unsigned)n;
-        set_bank((int)(off >> 16));
-        _fmemset(vram + lo, color, chunk);
-        off += chunk; n -= chunk;
-    }
-}
-
 /* ---------- init ---------- */
+
+#define MODE 0x111                      /* 640x480, 64K colours (5:6:5) */
 
 int gfx_init(void)
 {
-    unsigned gran = 64, fseg_, foff_;
-    if (!vbe_set_mode(0x101)) return 0;                 /* 640x480x256 */
-    if (vbe_mode_info(0x101, FP_SEG((void far *)vbe_info), FP_OFF((void far *)vbe_info))) {
-        gran = vbe_info[4] | ((unsigned)vbe_info[5] << 8);   /* window granularity in KB */
-        if (gran == 0 || gran > 64) gran = 64;
-    }
+    unsigned gran, attr, fseg_, foff_;
+
+    if (!vbe_mode_info(MODE, FP_SEG((void far *)vbe_info), FP_OFF((void far *)vbe_info)))
+        return 0;
+    attr = vbe_info[0] | ((unsigned)vbe_info[1] << 8);
+    if (!(attr & 1)) return 0;                                      /* mode not supported */
+    if (vbe_info[0x19] != 16 || vbe_info[0x1F] != 5 ||              /* bits per pixel, R, G, B sizes */
+        vbe_info[0x21] != 6 || vbe_info[0x23] != 5)
+        return 0;
+    gran = vbe_info[4] | ((unsigned)vbe_info[5] << 8);              /* window granularity in KB */
+    if (gran == 0 || gran > 64) gran = 64;
+    pitch = vbe_info[0x10] | ((unsigned)vbe_info[0x11] << 8);
+    if (pitch == 0) pitch = SCR_W * 2;
+    if (!vbe_set_mode(MODE)) return 0;
     bank_step = 64 / gran;
     cur_bank = -1;
+    fillok = 0;
     vga_get_font16(&fseg_, &foff_);
     font = (unsigned char far *)MK_FP(fseg_, foff_);
+
+    c_white  = rgb565(255, 255, 255);
+    c_black  = rgb565(0, 0, 0);
+    c_lgray  = rgb565(192, 192, 192);
+    c_dgray  = rgb565(128, 128, 128);
+    c_blue   = rgb565(0, 0, 128);
+    c_yellow = rgb565(255, 255, 0);
+    c_red    = rgb565(200, 0, 0);
     return 1;
 }
 
@@ -98,72 +100,45 @@ void gfx_close(void)
     vga_text_mode();
 }
 
-/* The image palette goes first, the UI colours take the free slots after it. */
-void gfx_load_palette(unsigned char pal[256][3], int ncolors)
-{
-    int i, j, k, next = ncolors, best;
-    long bd, d, dr, dg, db;
-
-    for (i = 0; i < 256; i++)
-        for (j = 0; j < 3; j++)
-            full[i][j] = (i < ncolors) ? pal[i][j] : 0;
-
-    for (k = 0; k < UI_N; k++) {
-        if (next < 256) {
-            for (j = 0; j < 3; j++) full[next][j] = ui_rgb[k][j];
-            *ui_idx[k] = (unsigned char)next;
-            next++;
-        } else {                                        /* palette is full: nearest colour */
-            best = 0; bd = 0x7FFFFFFFL;
-            for (i = 0; i < ncolors; i++) {
-                dr = (int)pal[i][0] - ui_rgb[k][0];
-                dg = (int)pal[i][1] - ui_rgb[k][1];
-                db = (int)pal[i][2] - ui_rgb[k][2];
-                d = dr * dr + dg * dg + db * db;
-                if (d < bd) { bd = d; best = i; }
-            }
-            *ui_idx[k] = (unsigned char)best;
-        }
-    }
-    for (i = 0; i < 256; i++)
-        for (j = 0; j < 3; j++)
-            dac[i * 3 + j] = full[i][j] >> 2;           /* DAC registers are 6 bit */
-    vga_set_palette(FP_SEG((void far *)dac), FP_OFF((void far *)dac));
-}
-
 /* ---------- primitives ---------- */
 
-void gfx_putline(int x, int y, const unsigned char far *src, int n)
+void gfx_putline(int x, int y, const unsigned far *src, int n)
 {
     if (y < 0 || y >= SCR_H) return;
     if (x < 0) { src -= x; n += x; x = 0; }
     if (x + n > SCR_W) n = SCR_W - x;
     if (n <= 0) return;
-    vram_write((unsigned long)y * SCR_W + x, src, n);
+    vram_write(OFF(x, y), (const unsigned char far *)src, n * 2);
 }
 
-void gfx_getline(int x, int y, unsigned char far *dst, int n)
+void gfx_getline(int x, int y, unsigned far *dst, int n)
 {
     if (y < 0 || y >= SCR_H) return;
     if (x < 0) { dst -= x; n += x; x = 0; }
     if (x + n > SCR_W) n = SCR_W - x;
     if (n <= 0) return;
-    vram_read((unsigned long)y * SCR_W + x, dst, n);
+    vram_read(OFF(x, y), (unsigned char far *)dst, n * 2);
 }
 
-void gfx_fill(int x, int y, int w, int h, int color)
+void gfx_fill(int x, int y, int w, int h, long color)
 {
-    int r;
+    int r, i;
+    unsigned c = (unsigned)color;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > SCR_W) w = SCR_W - x;
     if (y + h > SCR_H) h = SCR_H - y;
     if (w <= 0 || h <= 0) return;
+    if (!fillok || fillcolor != c) {
+        for (i = 0; i < SCR_W; i++) fillrow[i] = c;
+        fillcolor = c;
+        fillok = 1;
+    }
     for (r = 0; r < h; r++)
-        vram_fill((unsigned long)(y + r) * SCR_W + x, color, w);
+        vram_write(OFF(x, y + r), (const unsigned char far *)fillrow, w * 2);
 }
 
-void gfx_frame(int x, int y, int w, int h, int color)
+void gfx_frame(int x, int y, int w, int h, long color)
 {
     gfx_fill(x, y, w, 1, color);
     gfx_fill(x, y + h - 1, w, 1, color);
@@ -171,22 +146,23 @@ void gfx_frame(int x, int y, int w, int h, int color)
     gfx_fill(x + w - 1, y, 1, h, color);
 }
 
-/* One scanline of the whole string is built, then written once. */
-void gfx_text(int x, int y, const char *s, int fg, int bg)
+/* One scanline of the whole string is built, then written once. bg = -1: transparent. */
+void gfx_text(int x, int y, const char *s, long fg, long bg)
 {
     int n = strlen(s), r, i, b;
     unsigned char bits;
-    unsigned char *p;
+    unsigned *p;
+    unsigned f = (unsigned)fg, g = (unsigned)bg;
     if (x + n * CELL_W > SCR_W) n = (SCR_W - x) / CELL_W;
     if (n <= 0 || !font) return;
     for (r = 0; r < CELL_H; r++) {
-        if (bg < 0) gfx_getline(x, y + r, linebuf, n * CELL_W);
+        if (bg == -1L) gfx_getline(x, y + r, linebuf, n * CELL_W);
         for (i = 0; i < n; i++) {
             bits = font[(unsigned)(unsigned char)s[i] * 16 + r];
             p = linebuf + i * CELL_W;
             for (b = 0; b < 8; b++) {
-                if (bits & (0x80 >> b)) p[b] = (unsigned char)fg;
-                else if (bg >= 0) p[b] = (unsigned char)bg;
+                if (bits & (0x80 >> b)) p[b] = f;
+                else if (bg != -1L) p[b] = g;
             }
         }
         gfx_putline(x, y + r, linebuf, n * CELL_W);
@@ -203,7 +179,7 @@ void gfx_window(int col, int row, int cols, int rows, const char *title)
 }
 
 /* ---------- software mouse cursor ----------
-   The background under it is saved and restored, so it works with any palette. */
+   The background under it is saved and restored. */
 
 #define CUR_W 11
 #define CUR_H 16
@@ -225,13 +201,13 @@ static const char *arrow[CUR_H] = {
     "X    X..X  ",
     "     XXXX  "
 };
-static unsigned char cur_save[CUR_H][CUR_W];
+static unsigned cur_save[CUR_H][CUR_W];
 static int cur_x, cur_y, cur_cw, cur_ch, cur_drawn = 0;
 
 void cursor_draw(int x, int y)
 {
     int r, c;
-    unsigned char line[CUR_W];
+    unsigned line[CUR_W];
     char ch;
     cur_x = x; cur_y = y;
     cur_cw = (x + CUR_W > SCR_W) ? SCR_W - x : CUR_W;
@@ -239,7 +215,7 @@ void cursor_draw(int x, int y)
     if (cur_cw <= 0 || cur_ch <= 0) return;
     for (r = 0; r < cur_ch; r++) {
         gfx_getline(x, y + r, cur_save[r], cur_cw);
-        memcpy(line, cur_save[r], cur_cw);
+        memcpy(line, cur_save[r], cur_cw * 2);
         for (c = 0; c < cur_cw; c++) {
             ch = arrow[r][c];
             if (ch == 'X') line[c] = c_black;

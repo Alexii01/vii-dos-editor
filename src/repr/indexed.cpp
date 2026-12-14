@@ -2,7 +2,7 @@
 #include <string.h>
 #include <alloc.h>
 #include "le.h"
-#include "gfx.h"
+#include "pix.h"
 #include "progress.h"
 #include "indexed.h"
 
@@ -32,15 +32,40 @@ int Indexed::create(int w_, int h_)
 
 const char *Indexed::ext() { return ".BMP"; }
 
+/* the screen is a 16-bit mode: palette entries are converted to RGB565 once */
 void Indexed::prepare_display()
 {
-    gfx_load_palette(pal, ncolors);
+    unsigned lut[256];
+    int i;
+    for (i = 0; i < 256; i++)
+        lut[i] = (i < ncolors) ? rgb565(pal[i][0], pal[i][1], pal[i][2]) : 0;
+    pix_set_palette(lut);
 }
 
-/* the screen is an 8-bit palette mode, so a pixel on screen is the index itself */
-int Indexed::read_row(int x, int y, int n, unsigned char far *dst)
+int Indexed::read_row(int x, int y, int n, int step, unsigned far *dst)
 {
-    return store_read(handle, (unsigned long)y * w + x, dst, n);
+    unsigned char far *raw = bm_rawbuf();
+    if (!raw) return 0;
+    if (!store_read(handle, (unsigned long)y * w + x, raw, (unsigned)((n - 1) * step + 1)))
+        return 0;
+    pix_pal565(raw, dst, n, step);
+    return 1;
+}
+
+/* palette indices expanded to R,G,B */
+int Indexed::get_rgb(int x, int y, int n, unsigned char far *dst)
+{
+    unsigned char far *raw = bm_rawbuf();
+    int i;
+    if (!raw) return 0;
+    if (!store_read(handle, (unsigned long)y * w + x, raw, n)) return 0;
+    for (i = 0; i < n; i++) {
+        dst[0] = pal[raw[i]][0];
+        dst[1] = pal[raw[i]][1];
+        dst[2] = pal[raw[i]][2];
+        dst += 3;
+    }
+    return 1;
 }
 
 static long sq(int v) { return (long)v * v; }

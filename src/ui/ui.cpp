@@ -16,6 +16,7 @@
 #include "selector.h"
 #include "inputfld.h"
 #include "progress.h"
+#include "ppmout.h"
 #include "ui.h"
 
 #define PAN_STEP     32
@@ -23,6 +24,8 @@
 #define STATUS_Y     (SCR_H - CELL_H)
 #define NEW_W        300
 #define NEW_H        300
+#define EXPORT_NATIVE 0
+#define EXPORT_PPM    1
 
 int ui_dirty = 1;
 
@@ -37,6 +40,7 @@ static int dragging = 0, anch_x, anch_y, press_x, press_y, prev_btn = 0;
 static int quit_flag = 0;
 static char status[64] = "";
 static char pending_path[16];
+static int export_kind = EXPORT_NATIVE;
 
 static ShortcutTable keys;
 static TopBar topbar;
@@ -59,11 +63,13 @@ static void act_original(void);      static void act_help(void);
 static void act_undo(void);          static void act_toggle_bar(void);
 static void act_escape(void);        static void act_rotate_left(void);
 static void act_rotate_right(void);  static void act_reload(void);
+static void act_export_ppm(void);
 
 static MenuItem file_items[] = {
-    { "Import", "m", act_import },
-    { "Export", ",", act_export },
-    { "Exit",   "q", act_exit }
+    { "Import",     "m", act_import },
+    { "Export",     ",", act_export },
+    { "Export PPM", "p", act_export_ppm },
+    { "Exit",       "q", act_exit }
 };
 static MenuItem tools_items[] = {
     { "Selection",          "g", act_selection },
@@ -79,7 +85,7 @@ static Menu tools_menu("Tools", tools_items, 7);
 
 static const char *help_lines[] = {
     "Menus:   .  File      t  Tools",
-    "In File: m  Import    ,  Export    q  Exit",
+    "In File: m Import  , Export  p Export PPM  q Exit",
     "",
     "Selection:  g  mode on/off (drag with the mouse)",
     "            G  select whole image",
@@ -177,8 +183,8 @@ static void do_zoom(int delta)
 
 /* ---------- drawing ---------- */
 
-static unsigned char cbuf[SCR_W];
-static unsigned char srcbuf[7200];      /* source pixels of one screen row (up to 11x zoom-out) */
+static unsigned cbuf[SCR_W + 2];        /* one screen row, RGB565 */
+static unsigned srcbuf[330];            /* source pixels of one row when zoomed in (at most 322) */
 
 static void draw_canvas(void)
 {
@@ -207,11 +213,11 @@ static void draw_canvas(void)
             last_iy = iy;
             rel = x0 - ox;                          /* first visible column, in screen units */
             if (zoom == 0) {
-                img->read_row((int)rel, iy, n, cbuf);
+                img->read_row((int)rel, iy, n, 1, cbuf);
             } else if (zoom > 0) {
                 first = (int)(rel / f);
                 count = (int)((rel + n - 1) / f) - first + 1;
-                img->read_row(first, iy, count, srcbuf);
+                img->read_row(first, iy, count, 1, srcbuf);
                 ix = 0;
                 rep = f - (int)(rel % f);
                 for (k = 0; k < n; k++) {
@@ -219,10 +225,7 @@ static void draw_canvas(void)
                     if (--rep == 0) { ix++; rep = f; }
                 }
             } else {
-                first = (int)(rel * f);
-                count = (n - 1) * f + 1;
-                img->read_row(first, iy, count, srcbuf);
-                for (k = 0; k < n; k++) cbuf[k] = srcbuf[k * f];
+                img->read_row((int)(rel * f), iy, n, f, cbuf);      /* every f-th pixel */
             }
         }
         gfx_putline(x0, sy, cbuf, n);
@@ -230,7 +233,7 @@ static void draw_canvas(void)
 }
 
 /* frame edges are clipped to the viewport (coordinates can be far outside the screen) */
-static void edge_h(long y, long xa, long xb, int color)
+static void edge_h(long y, long xa, long xb, unsigned color)
 {
     if (y < vp_top() || y >= vp_top() + vp_h()) return;
     if (xa < 0) xa = 0;
@@ -238,7 +241,7 @@ static void edge_h(long y, long xa, long xb, int color)
     if (xb > xa) gfx_fill((int)xa, (int)y, (int)(xb - xa), 1, color);
 }
 
-static void edge_v(long x, long ya, long yb, int color)
+static void edge_v(long x, long ya, long yb, unsigned color)
 {
     if (x < 0 || x >= SCR_W) return;
     if (ya < vp_top()) ya = vp_top();
@@ -246,7 +249,7 @@ static void edge_v(long x, long ya, long yb, int color)
     if (yb > ya) gfx_fill((int)x, (int)ya, 1, (int)(yb - ya), color);
 }
 
-static void rect_frame(long a, long b, long c, long d, int color)
+static void rect_frame(long a, long b, long c, long d, unsigned color)
 {
     edge_h(b, a, c, color);
     edge_h(d - 1, a, c, color);
@@ -355,8 +358,14 @@ static void cap_selector(int k)
 static void do_save(const char *path)
 {
     char msg[40];
-    if (img->save(path, &progress)) {
-        img->set_file(path);                /* later exports default to this name */
+    int ok;
+    if (export_kind == EXPORT_PPM) {
+        ok = export_ppm(*img, path, &progress);     /* a one-off export: the image keeps its name */
+    } else {
+        ok = img->save(path, &progress);
+        if (ok) img->set_file(path);                /* later exports default to this name */
+    }
+    if (ok) {
         sprintf(msg, "Saved %s", path);
         set_status(msg);
     } else {
@@ -387,7 +396,7 @@ static void cap_input(int k)
     if (r == IN_CONTINUE) return;
     if (r == IN_ACCEPT && input.len == 0) { set_status("Enter a name"); return; }
     if (r == IN_CANCEL) { close_modal(); return; }
-    sprintf(pending_path, "%s%s", input.buf, img->ext());
+    sprintf(pending_path, "%s%s", input.buf, export_kind == EXPORT_PPM ? ".PPM" : img->ext());
     close_modal();
     t = fopen(pending_path, "rb");
     if (t) {                                        /* exists: ask first */
@@ -442,7 +451,16 @@ static void act_import(void)
 static void act_export(void)
 {
     begin_action();
+    export_kind = EXPORT_NATIVE;
     input.show("Export as", img->name, 8, img->ext(), name_filter);
+    keys.set_capture(cap_input);
+}
+
+static void act_export_ppm(void)
+{
+    begin_action();
+    export_kind = EXPORT_PPM;
+    input.show("Export PPM as", img->name, 8, ".PPM", name_filter);
     keys.set_capture(cap_input);
 }
 
@@ -566,6 +584,7 @@ static void file_hook(Menu *, int is_open)
 {
     keys.set_action('m', is_open ? act_import : noop);
     keys.set_action(',', is_open ? act_export : noop);
+    keys.set_action('p', is_open ? act_export_ppm : noop);
     keys.set_action('q', is_open ? act_exit : noop);
 }
 
@@ -586,6 +605,7 @@ int ui_init(void)
 
     keys.add('.', act_menu_file);   keys.add('t', act_menu_tools);
     keys.add('m', noop);            keys.add(',', noop);            keys.add('q', noop);
+    keys.add('p', noop);
     keys.add('g', act_selection);   keys.add('G', act_select_all);
     keys.add('u', act_bright_up);   keys.add('U', act_bright_down);
     keys.add('i', act_contrast_up); keys.add('I', act_contrast_down);
