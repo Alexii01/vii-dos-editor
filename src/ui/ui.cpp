@@ -6,7 +6,7 @@
 #include "gfx.h"
 #include "store.h"
 #include "bitmap.h"
-#include "indexed.h"
+#include "rgb.h"
 #include "fx.h"
 #include "import.h"
 #include "ppmout.h"
@@ -16,6 +16,7 @@
 #include "popup.h"
 #include "selector.h"
 #include "inputfld.h"
+#include "clrpick.h"
 #include "progress.h"
 #include "ui.h"
 
@@ -27,6 +28,10 @@
 #define EXPORT_NATIVE 0
 #define EXPORT_PPM    1
 
+/* the current tool decides what the mouse does on the image */
+#define TOOL_SELECT   0
+#define TOOL_PICK     1
+
 int ui_dirty = 1;
 
 /* ---------- state ---------- */
@@ -35,19 +40,31 @@ static Undo undo;
 static int  zoom = 0;                               /* -10..10, 0 = 1:1 */
 static long offx = 0, offy = 0;                     /* view offset in screen pixels */
 static int status_visible = 1;
-static int sel_mode = 0, has_sel = 0;
+static int tool = TOOL_SELECT;
+static int has_sel = 0;
 static int sel_x0, sel_y0, sel_x1, sel_y1;          /* selection in image coordinates */
 static int dragging = 0, anch_x, anch_y, press_x, press_y, prev_btn = 0;
+static int pick_x = -1, pick_y = -1;
 static int quit_flag = 0;
 static int export_kind = EXPORT_NATIVE;
 static char status[64] = "";
 static char pending_path[16];
+
+static const char *tool_names[] = { "Select", "Eyedropper" };
+
+/* colours: RGB 0..255; fill can be "none"; the outline has a width in pixels */
+static int fill_r = 0,   fill_g = 0, fill_b = 0, fill_none = 0;
+static int out_r  = 200, out_g  = 0, out_b  = 0, out_w = 2;
+static Chip fill_chip, out_chip;
+static int picker_target = 0;                       /* 0 = fill, 1 = outline */
+static int pk_old_r, pk_old_g, pk_old_b, pk_old_none, pk_old_w;
 
 static ShortcutTable keys;
 static TopBar topbar;
 static Popup help, confirm;
 static Selector selector;
 static InputField input;
+static ColorPicker picker;
 static Progress progress;
 
 /* ---------- actions (declared first: the menus point at them) ---------- */
@@ -68,6 +85,8 @@ static void act_help(void);          static void act_undo(void);
 static void act_toggle_bar(void);    static void act_toggle_status(void);
 static void act_escape(void);        static void act_rotate_left(void);
 static void act_rotate_right(void);  static void act_reload(void);
+static void act_eyedropper(void);    static void act_swap(void);
+static void act_fill_color(void);    static void act_out_color(void);
 
 static MenuItem file_items[] = {
     { "Import",     "m", act_import },
@@ -76,27 +95,37 @@ static MenuItem file_items[] = {
     { "Exit",       "q", act_exit }
 };
 static MenuItem tools_items[] = {
-    { "Selection",          "g", act_selection },
+    { "Select tool",        "g", act_selection },
     { "Select whole image", "G", act_select_all },
     { "Brightness up",      "u", act_bright_up },
     { "Brightness down",    "U", act_bright_down },
     { "Contrast up",        "i", act_contrast_up },
     { "Contrast down",      "I", act_contrast_down },
     { "Invert",             "o", act_invert },
-    { "Blur",               "b", act_blur },
-    { "Flip vertically",    "S", act_flip_v },
-    { "Flip horizontally",  "D", act_flip_h },
-    { "Turn pixels left",   "W", act_rot_sel_left },
-    { "Turn pixels right",  "E", act_rot_sel_right }
+    { "Blur",               "p", act_blur },
+    { "Flip vertically",    "W", act_flip_v },
+    { "Flip horizontally",  "E", act_flip_h },
+    { "Turn pixels left",   "S", act_rot_sel_left },
+    { "Turn pixels right",  "D", act_rot_sel_right }
+};
+static MenuItem paint_items[] = {
+    { "Eyedropper",   "c", act_eyedropper },
+    { "Swap colours", "x", act_swap }
 };
 static Menu file_menu("File", file_items, 4);
 static Menu tools_menu("Tools", tools_items, 12);
+static Menu paint_menu("Paint", paint_items, 2);
 
 static const char *help_lines[] = {
     "Menus:   .  File      t  Tools",
     "In File: m Import  , Export  p Export PPM  q Exit",
     "",
-    "Selection:  g  mode on/off (drag with the mouse)",
+    "Colours:  click the two squares at the top right (fill, outline)",
+    "          z / Z  fill / outline colour dialog",
+    "          x      swap the two colours",
+    "          c      eyedropper: left click = fill, right click = outline",
+    "",
+    "Selection:  g  select tool (drag with the mouse)",
     "            G  select whole image",
     "            Esc  clear selection",
     "",
@@ -104,7 +133,7 @@ static const char *help_lines[] = {
     "  u / U  brightness up / down",
     "  i / I  contrast up / down",
     "  o      invert",
-    "  b      blur",
+    "  p      blur",
     "",
     "Selection tools (no selection = whole image):",
     "  W / E  flip vertically / horizontally",
@@ -146,6 +175,116 @@ static void show_result(int r)          /* result of an editing function of Bitm
     else if (r == 2) set_status("Applied (not enough memory for undo)");
     else set_status("Applied");
 }
+
+/* ---------- colours ---------- */
+
+static void sync_chips(void)
+{
+    fill_chip.color = rgb565(fill_r, fill_g, fill_b);
+    fill_chip.none = fill_none;
+    out_chip.color = rgb565(out_r, out_g, out_b);
+    out_chip.none = 0;
+    ui_dirty = 1;
+}
+
+static void snap_one(int *r, int *g, int *b, const unsigned char far *pal, int n)
+{
+    int i = palette_nearest(pal, n, *r, *g, *b);
+    *r = pal[i * 3]; *g = pal[i * 3 + 1]; *b = pal[i * 3 + 2];
+}
+
+/* on a palette image only its own colours can be drawn with */
+static void snap_colors(void)
+{
+    int n = img->palette_count();
+    const unsigned char far *pal = img->palette_rgb();
+    if (n > 0 && pal) {
+        snap_one(&fill_r, &fill_g, &fill_b, pal, n);
+        snap_one(&out_r, &out_g, &out_b, pal, n);
+    }
+    sync_chips();
+}
+
+/* the dialog reports every change: the colours follow it live */
+static void picker_changed(void)
+{
+    if (picker_target == 0) {
+        fill_r = picker.r; fill_g = picker.g; fill_b = picker.b; fill_none = picker.none;
+    } else {
+        out_r = picker.r; out_g = picker.g; out_b = picker.b; out_w = picker.thickness;
+    }
+    sync_chips();
+}
+
+static void close_picker(int accept)
+{
+    if (!accept) {                                  /* Cancel puts the old values back */
+        if (picker_target == 0) {
+            fill_r = pk_old_r; fill_g = pk_old_g; fill_b = pk_old_b; fill_none = pk_old_none;
+        } else {
+            out_r = pk_old_r; out_g = pk_old_g; out_b = pk_old_b; out_w = pk_old_w;
+        }
+    }
+    picker.hide();
+    keys.clear_capture();
+    sync_chips();
+    ui_dirty = 1;
+}
+
+static void cap_picker(int k)
+{
+    int r = picker.key(k);
+    picker.dirty = 0;
+    ui_dirty = 1;
+    if (r != CP_CONTINUE) close_picker(r == CP_ACCEPT);
+}
+
+static void open_picker(int target)
+{
+    int n = img->palette_count();
+    const unsigned char far *pal = img->palette_rgb();
+    begin_action();
+    picker_target = target;
+    if (target == 0) {
+        pk_old_r = fill_r; pk_old_g = fill_g; pk_old_b = fill_b; pk_old_none = fill_none;
+        picker.show("Fill colour", fill_r, fill_g, fill_b, fill_none, -1, 1, pal, n);
+    } else {
+        pk_old_r = out_r; pk_old_g = out_g; pk_old_b = out_b; pk_old_w = out_w;
+        picker.show("Outline colour", out_r, out_g, out_b, 0, out_w, 0, pal, n);
+    }
+    keys.set_capture(cap_picker);
+}
+
+static void chip_fill_click(void) { open_picker(0); }
+static void chip_out_click(void)  { open_picker(1); }
+
+static void act_fill_color(void) { open_picker(0); }
+static void act_out_color(void)  { open_picker(1); }
+
+static void act_swap(void)
+{
+    int t;
+    begin_action();
+    t = fill_r; fill_r = out_r; out_r = t;
+    t = fill_g; fill_g = out_g; out_g = t;
+    t = fill_b; fill_b = out_b; out_b = t;
+    sync_chips();
+    set_status("Fill and outline colours swapped");
+}
+
+/* ---------- tools ---------- */
+
+static void set_tool(int t, const char *msg)
+{
+    begin_action();
+    tool = t;
+    dragging = 0;
+    pick_x = pick_y = -1;
+    set_status(msg);
+}
+
+static void act_selection(void)  { set_tool(TOOL_SELECT, "Select tool: drag on the image"); }
+static void act_eyedropper(void) { set_tool(TOOL_PICK, "Eyedropper: left click sets fill, right click sets outline"); }
 
 /* ---------- view ---------- */
 
@@ -194,6 +333,22 @@ static void screen_to_image(int sx, int sy, int *ix, int *iy)
     if (dy > img->h - 1) dy = img->h - 1;
     *ix = (int)dx;
     *iy = (int)dy;
+}
+
+/* screen -> image pixel, 0 when the point is not over the image */
+static int hit_image(int sx, int sy, int *ix, int *iy)
+{
+    long ox, oy, dx, dy;
+    int f = zfactor();
+    view_origin(&ox, &oy);
+    dx = sx - ox; dy = sy - oy;
+    if (dx < 0 || dy < 0) return 0;
+    if (zoom >= 0) { dx /= f; dy /= f; }
+    else           { dx *= f; dy *= f; }
+    if (dx >= img->w || dy >= img->h) return 0;
+    *ix = (int)dx;
+    *iy = (int)dy;
+    return 1;
 }
 
 static void do_zoom(int delta)
@@ -310,8 +465,8 @@ static void draw_status(void)
     else sprintf(zs, "1/%d", 1 - zoom);
     if (has_sel) sprintf(ss, "sel %d,%d-%d,%d", sel_x0, sel_y0, sel_x1, sel_y1);
     else strcpy(ss, "no selection");
-    sprintf(buf, " %s%s %dx%d | %s | %s%s | %s", img->name, img->ext(), img->w, img->h, zs, ss,
-            sel_mode ? " [SELECT]" : "", status);
+    sprintf(buf, " %s%s %dx%d | %s | %s | %s | %s", img->name, img->ext(), img->w, img->h, zs,
+            tool_names[tool], ss, status);
     l = strlen(buf);
     while (l < COLS) buf[l++] = ' ';                /* pad: opaque text replaces the old fill */
     buf[l] = 0;
@@ -328,6 +483,7 @@ void ui_draw(void)
     if (selector.visible) selector.draw();
     if (input.visible) input.draw();
     if (confirm.visible) confirm.draw();
+    if (picker.visible) picker.draw();
 }
 
 /* ---------- selection that follows the image ---------- */
@@ -344,11 +500,17 @@ static void sel_follow(int clockwise, int ow, int oh)
 
 /* ---------- bitmaps ---------- */
 
+/* a white true-colour canvas */
 static Bitmap *make_blank(void)
 {
-    Indexed *b = new Indexed;
+    Rgb *b = new Rgb;
     if (!b) { image_error = "Not enough memory"; return 0; }
-    if (!b->create(NEW_W, NEW_H)) { delete b; return 0; }
+    if (!b->alloc(NEW_W, NEW_H)) { delete b; return 0; }
+    if (!store_fill(b->handle, 0UL, 255, (unsigned long)NEW_W * NEW_H * 3)) {
+        delete b;
+        image_error = "Extended memory error";
+        return 0;
+    }
     return b;
 }
 
@@ -358,6 +520,7 @@ static void install_image_state(void)
     has_sel = 0; dragging = 0;
     undo_clear(undo);
     img->prepare_display();
+    snap_colors();
     view_clamp();
     ui_dirty = 1;
 }
@@ -521,13 +684,6 @@ static void act_export_ppm(void)
 
 static void act_exit(void) { quit_flag = 1; }
 
-static void act_selection(void)
-{
-    begin_action();
-    sel_mode = !sel_mode;
-    set_status(sel_mode ? "Selection mode on: drag on the image" : "Selection mode off");
-}
-
 static void act_select_all(void)
 {
     begin_action();
@@ -686,7 +842,7 @@ static void act_escape(void)
 {
     if (topbar.open_menu()) { begin_action(); return; }
     begin_action();
-    has_sel = 0; sel_mode = 0; dragging = 0;
+    has_sel = 0; dragging = 0;
     set_status("Selection cleared");
 }
 
@@ -696,8 +852,24 @@ static void file_hook(Menu *, int is_open)
 {
     keys.set_action('m', is_open ? act_import : noop);
     keys.set_action(',', is_open ? act_export : noop);
-    keys.set_action('p', is_open ? act_export_ppm : noop);
+    keys.set_action('p', is_open ? act_export_ppm : act_blur);     /* p is blur when the menu is closed */
     keys.set_action('q', is_open ? act_exit : noop);
+}
+
+/* ---------- eyedropper ---------- */
+
+static void pick_color(int sx, int sy, int to_outline)
+{
+    int ix, iy;
+    unsigned char px[8];
+    char msg[40];
+    if (!hit_image(sx, sy, &ix, &iy)) return;
+    if (!img->get_rgb(ix, iy, 1, px)) return;
+    if (to_outline) { out_r = px[0]; out_g = px[1]; out_b = px[2]; }
+    else            { fill_r = px[0]; fill_g = px[1]; fill_b = px[2]; fill_none = 0; }
+    sync_chips();
+    sprintf(msg, "%s colour #%02X%02X%02X", to_outline ? "Outline" : "Fill", px[0], px[1], px[2]);
+    set_status(msg);
 }
 
 /* ---------- init / input ---------- */
@@ -711,19 +883,28 @@ int ui_init(void)
     if (!img) return 0;
     img->prepare_display();
 
+    fill_chip.click = chip_fill_click;
+    out_chip.click = chip_out_click;
+    picker.on_change = picker_changed;
+    sync_chips();
+
     file_menu.hook = file_hook;
     topbar.add(&file_menu);
     topbar.add(&tools_menu);
+    topbar.add(&paint_menu);
+    topbar.add_chip(&fill_chip);
+    topbar.add_chip(&out_chip);
 
     keys.add('.', act_menu_file);   keys.add('t', act_menu_tools);
-    keys.add('m', noop);            keys.add(',', noop);
-    keys.add('p', noop);            keys.add('q', noop);
+    keys.add('m', noop);            keys.add(',', noop);            keys.add('q', noop);
     keys.add('g', act_selection);   keys.add('G', act_select_all);
+    keys.add('c', act_eyedropper);  keys.add('x', act_swap);
+    keys.add('z', act_fill_color);  keys.add('Z', act_out_color);
     keys.add('u', act_bright_up);   keys.add('U', act_bright_down);
     keys.add('i', act_contrast_up); keys.add('I', act_contrast_down);
-    keys.add('o', act_invert);      keys.add('b', act_blur);
-    keys.add('S', act_flip_v);      keys.add('D', act_flip_h);
-    keys.add('W', act_rot_sel_left); keys.add('E', act_rot_sel_right);
+    keys.add('o', act_invert);      keys.add('p', act_blur);
+    keys.add('W', act_flip_v);      keys.add('E', act_flip_h);
+    keys.add('S', act_rot_sel_left); keys.add('D', act_rot_sel_right);
     keys.add('h', act_pan_left);    keys.add('l', act_pan_right);
     keys.add('k', act_pan_up);      keys.add('j', act_pan_down);
     keys.add('d', act_zoom_in);     keys.add('s', act_zoom_out);
@@ -755,10 +936,11 @@ void ui_key(int key)
 
 void ui_mouse(int x, int y, int buttons)
 {
-    int left = buttons & 1, pressed, released, any_pressed;
-    int ix, iy, a0, b0, a1, b1;
+    int left = buttons & 1, right = (buttons & 2) != 0, pressed, rpressed, released, any_pressed;
+    int ix, iy, a0, b0, a1, b1, r;
 
     pressed = left && !(prev_btn & 1);
+    rpressed = right && !(prev_btn & 2);
     released = !left && (prev_btn & 1);
     any_pressed = (buttons & ~prev_btn) != 0;
     prev_btn = buttons;
@@ -767,29 +949,43 @@ void ui_mouse(int x, int y, int buttons)
         if (any_pressed) { help.hide(); keys.clear_capture(); ui_dirty = 1; }
         return;
     }
+    if (picker.visible) {
+        r = picker.mouse(x, y, buttons);
+        if (picker.dirty) { picker.dirty = 0; ui_dirty = 1; }
+        if (r != CP_CONTINUE) close_picker(r == CP_ACCEPT);
+        return;
+    }
     if (selector.visible || input.visible || confirm.visible) return;
 
-    if (pressed) {
-        if (topbar.click(x, y)) { ui_dirty = 1; return; }
-        if (sel_mode && y >= vp_top() && y < status_y()) {
+    if (pressed && topbar.click(x, y)) { ui_dirty = 1; return; }
+
+    if (tool == TOOL_SELECT) {
+        if (pressed && y >= vp_top() && y < status_y()) {
             screen_to_image(x, y, &anch_x, &anch_y);
             press_x = x; press_y = y;
             dragging = 1; has_sel = 1;
             sel_x0 = sel_x1 = anch_x; sel_y0 = sel_y1 = anch_y;
             ui_dirty = 1;
         }
-    }
-    if (dragging) {
-        screen_to_image(x, y, &ix, &iy);
-        a0 = anch_x < ix ? anch_x : ix;  a1 = anch_x < ix ? ix : anch_x;
-        b0 = anch_y < iy ? anch_y : iy;  b1 = anch_y < iy ? iy : anch_y;
-        if (a0 != sel_x0 || a1 != sel_x1 || b0 != sel_y0 || b1 != sel_y1) {
-            sel_x0 = a0; sel_x1 = a1; sel_y0 = b0; sel_y1 = b1;
-            ui_dirty = 1;
+        if (dragging) {
+            screen_to_image(x, y, &ix, &iy);
+            a0 = anch_x < ix ? anch_x : ix;  a1 = anch_x < ix ? ix : anch_x;
+            b0 = anch_y < iy ? anch_y : iy;  b1 = anch_y < iy ? iy : anch_y;
+            if (a0 != sel_x0 || a1 != sel_x1 || b0 != sel_y0 || b1 != sel_y1) {
+                sel_x0 = a0; sel_x1 = a1; sel_y0 = b0; sel_y1 = b1;
+                ui_dirty = 1;
+            }
+            if (released) {
+                dragging = 0;
+                if (x == press_x && y == press_y) { has_sel = 0; ui_dirty = 1; }   /* plain click */
+            }
         }
-        if (released) {
-            dragging = 0;
-            if (x == press_x && y == press_y) { has_sel = 0; ui_dirty = 1; }   /* plain click */
+    } else if (tool == TOOL_PICK) {
+        if ((left || right) && y >= vp_top() && y < status_y() &&
+            (pressed || rpressed || x != pick_x || y != pick_y)) {
+            pick_x = x; pick_y = y;
+            pick_color(x, y, right);                /* the right button picks the outline colour */
         }
+        if (!left && !right) pick_x = pick_y = -1;
     }
 }

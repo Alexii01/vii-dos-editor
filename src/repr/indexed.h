@@ -21,6 +21,8 @@ public:
     virtual void build_table(const Effect *fx, int param, unsigned char far *table);
     virtual void blur_row(const unsigned char far *a, const unsigned char far *c,
                           const unsigned char far *b, unsigned char far *out, int n);
+    virtual int  palette_count();
+    virtual const unsigned char far *palette_rgb();
 
 private:
     int nearest(int r, int g, int b, int prefer);

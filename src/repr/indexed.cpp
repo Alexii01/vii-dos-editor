@@ -186,3 +186,7 @@ int Indexed::save(const char *path, Progress *pg)
     if (!ok) remove(path);
     return ok;
 }
+
+int Indexed::palette_count() { return ncolors; }
+
+const unsigned char far *Indexed::palette_rgb() { return &pal[0][0]; }

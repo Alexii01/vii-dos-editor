@@ -45,6 +45,9 @@ public:
     virtual int  save(const char *path, Progress *pg) = 0;
     /* table effects: fills table[256] so that every byte of the image is replaced by table[byte] */
     virtual void build_table(const Effect *fx, int param, unsigned char far *table) = 0;
+    /* palette images: the number of colours and the palette as R,G,B triples; 0 and 0 for true colour */
+    virtual int palette_count() { return 0; }
+    virtual const unsigned char far *palette_rgb() { return 0; }
     /* blur: a, c, b are the rows above, at and below, each n+2 pixels (one extra on both sides) */
     virtual void blur_row(const unsigned char far *a, const unsigned char far *c,
                           const unsigned char far *b, unsigned char far *out, int n) = 0;

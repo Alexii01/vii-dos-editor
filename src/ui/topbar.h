@@ -1,7 +1,14 @@
-#ifndef TOP_BAR_H
-#define TOP_BAR_H
+#ifndef TOPBAR_H
+#define TOPBAR_H
 
 #include "menus.h"
+
+/* a coloured square at the right end of the bar */
+struct Chip {
+    unsigned color;                     /* RGB565 */
+    int none;                           /* 1 = drawn crossed out (no colour) */
+    void (*click)(void);
+};
 
 /* the strip menus live in. It is optional: a drop-down opened with a key
    still appears when the bar is hidden. */
@@ -10,6 +17,7 @@ public:
     int visible;
     TopBar();
     void add(Menu *m);
+    void add_chip(Chip *c);
     void toggle(int i);
     void close_all();
     Menu *open_menu();
@@ -17,7 +25,8 @@ public:
     void draw();
 private:
     Menu *menus[4];
-    int n, next_col;
+    Chip *chips[4];
+    int n, nchips, next_col;
 };
 
 #endif

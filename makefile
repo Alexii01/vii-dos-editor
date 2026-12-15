@@ -11,7 +11,7 @@ HDRS = src\gfx.h src\dosint.h src\xmem.h src\compat.h \
        src\repr\store.h src\repr\bitmap.h src\repr\indexed.h src\repr\le.h \
        src\repr\fx\fx.h src\import\import.h src\import\bmp.h \
 	   src\pix.h src\repr\rgb.h src\import\ppm.h src\export\ppmout.h \
-	   src\repr\fx\blur.h
+	   src\repr\fx\blur.h src\ui\field.h src\ui\clrpick.h
 
 OBJS = obj\main.obj obj\gfx.obj obj\mem.obj \
        obj\ui.obj obj\keys.obj obj\menus.obj obj\topbar.obj obj\popup.obj \
@@ -19,7 +19,7 @@ OBJS = obj\main.obj obj\gfx.obj obj\mem.obj \
        obj\store.obj obj\bitmap.obj obj\indexed.obj \
        obj\bright.obj obj\contrast.obj obj\invert.obj \
        obj\import.obj obj\bmp.obj obj\pix.obj obj\rgb.obj \
-	   obj\ppm.obj obj\ppmout.obj obj\blur.obj
+	   obj\ppm.obj obj\ppmout.obj obj\blur.obj obj\field.obj obj\clrpick.obj
 
 build\editor.exe: $(OBJS)
     echo $(LIBDIR)\c0l.obj+> link.rsp
@@ -46,6 +46,8 @@ build\editor.exe: $(OBJS)
 	echo obj\ppm.obj+>> link.rsp
     echo obj\ppmout.obj+>> link.rsp
     echo obj\blur.obj+>> link.rsp
+	echo obj\field.obj+>> link.rsp
+    echo obj\clrpick.obj+>> link.rsp
     echo obj\bmp.obj>> link.rsp
     echo build\editor.exe>> link.rsp
     echo nul>> link.rsp
@@ -164,6 +166,16 @@ obj\blur.obj: src\repr\fx\blur.cpp $(HDRS)
     tcc -c $(CFLAGS) src\repr\fx\blur.cpp
     copy blur.obj obj > nul
     del blur.obj
+
+obj\field.obj: src\ui\field.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\ui\field.cpp
+    copy field.obj obj > nul
+    del field.obj
+
+obj\clrpick.obj: src\ui\clrpick.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\ui\clrpick.cpp
+    copy clrpick.obj obj > nul
+    del clrpick.obj
 
 obj\bmp.obj: src\import\bmp.cpp $(HDRS)
     tcc -c $(CFLAGS) src\import\bmp.cpp
