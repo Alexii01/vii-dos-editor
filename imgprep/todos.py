@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""img2bmp.py - prepare JPEG/PNG images for the DOS editor.
+"""todos.py - prepare JPEG/PNG images for the DOS editor.
 
-Output: 8-bit, uncompressed, palette-based BMP (what the editor imports).
+Output: 8-bit, uncompressed, palette-based BMP or 24-bit (RGB) uncompressed BMP images (what the editor imports).
 Images larger than --max are scaled down (aspect ratio kept); smaller ones keep
 their original resolution unless --upscale is given.
 
 Usage:
-    python img2bmp.py                             every JPEG/PNG in the current folder
-    python img2bmp.py photo.jpg                   -> PHOTO.BMP
-    python img2bmp.py photo.png out.bmp           -> OUT.BMP
-    python img2bmp.py --max 1000x800              (default 320x240)
-    python img2bmp.py --colors 128                (default 240)
-    python img2bmp.py --no-dither
-    python img2bmp.py small.png --upscale         (also enlarge small images)
+    python todos.py                             every JPEG/PNG in the current folder
+    python todos.py photo.jpg                   -> PHOTO.BMP
+    python todos.py photo.png out.bmp           -> OUT.BMP
+    python todos.py --max 1000x800              (default 320x240)
+    python todos.py --colors 128                (default 240)
+    python todos.py --no-dither
+    python todos.py small.png --upscale         (also enlarge small images)
 """
 import argparse
 import re
@@ -131,7 +131,7 @@ def convert(src: Path, dst: Path, args) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="JPEG/PNG -> 8-bit BMP for the DOS editor")
+    ap = argparse.ArgumentParser(description="JPEG/PNG -> 24/8-bit BMP for the DOS editor")
     ap.add_argument("input", type=Path, nargs="?",
                     help="image to convert; leave out to convert every JPEG/PNG in the current folder")
     ap.add_argument("output", type=Path, nargs="?", help="output name (single file only)")

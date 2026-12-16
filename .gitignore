@@ -7,9 +7,12 @@ link.rsp
 *.venv/
 *.txt
 
+!requirements.txt
+
 # Images
 *.png
 *.jpeg
 *.jpg
 *.bmp
+
 
