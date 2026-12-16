@@ -106,3 +106,13 @@ int Rgb::save(const char *path, Progress *pg)
     if (!ok) remove(path);
     return ok;
 }
+
+void Rgb::color_bytes(int r, int g, int b, unsigned char far *out)
+{
+    out[0] = (unsigned char)r; out[1] = (unsigned char)g; out[2] = (unsigned char)b;
+}
+
+void Rgb::color_rgb(const unsigned char far *px, int *r, int *g, int *b)
+{
+    *r = px[0]; *g = px[1]; *b = px[2];
+}

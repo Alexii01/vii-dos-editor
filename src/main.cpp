@@ -48,6 +48,11 @@ int main(void)
             ui_draw();
             cursor_draw(mx, my);
             lx = mx; ly = my;
+        } else if (ui_region_pending()) {       /* only the pixels around a stroke */
+            cursor_erase();
+            ui_draw_region();
+            cursor_draw(mx, my);
+            lx = mx; ly = my;
         } else if (mx != lx || my != ly) {      /* only the cursor moved */
             cursor_erase();
             cursor_draw(mx, my);

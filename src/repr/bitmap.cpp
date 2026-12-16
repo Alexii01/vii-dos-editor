@@ -250,6 +250,11 @@ int Bitmap::rotate(int clockwise, Progress *pg)
 int undo_apply(Bitmap &bm, Undo &u, Progress *pg)
 {
     if (!u.valid) return 0;
+    if (u.tiled) {
+        store_tiles_restore(u, bm.handle);
+        undo_clear(u);
+        return 1;
+    }
     if (u.rot) {                                    /* last action was a rotation: turn back */
         if (!bm.rotate(u.rot < 0, pg)) return -1;
         undo_clear(u);

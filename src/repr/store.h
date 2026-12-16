@@ -36,8 +36,20 @@ int  store_reverse_row(unsigned handle, int iw, int bpp, int x0, int y, int w);
 struct Undo {
     int valid, x, y, w, h;
     int rot;                            /* 0 = rectangle backup, +1 = right turn, -1 = left turn */
-    unsigned handle;                    /* XMS block with the backed-up rectangle */
+    unsigned handle;                    /* XMS block with the backed-up rectangle or the saved tiles */
+    int tiled;                          /* 1 = tile backup (strokes and fills) */
+    int tcols, iw, ih, bpp;             /* tile backup: tiles per row, image size, bytes per pixel */
+    unsigned nslots, used;              /* tile backup: slots available / in use */
+    int lost;                           /* more tiles were touched than the backup can hold */
+    unsigned far *map;                  /* per tile: 0 = not saved, else slot number + 1 */
 };
+
+/* Tile backup for strokes and fills: the pixels about to change are saved, tile by tile, the
+   first time a tile is touched. begin: 1 = ok, 0 = no memory (draw without undo). finish: 1 = undoable. */
+int  store_tiles_begin(Undo &u, int iw, int ih, int bpp);
+void store_tiles_touch(Undo &u, unsigned src, int x0, int y0, int x1, int y1);
+void store_tiles_restore(const Undo &u, unsigned dst);
+int  store_tiles_finish(Undo &u);
 
 void undo_init(Undo &u);
 void undo_clear(Undo &u);

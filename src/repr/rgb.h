@@ -19,6 +19,8 @@ public:
     virtual void build_table(const Effect *fx, int param, unsigned char far *table);
     virtual void blur_row(const unsigned char far *a, const unsigned char far *c,
                           const unsigned char far *b, unsigned char far *out, int n);
+    virtual void color_bytes(int r, int g, int b, unsigned char far *out);
+    virtual void color_rgb(const unsigned char far *px, int *r, int *g, int *b);
 };
 
 #endif

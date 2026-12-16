@@ -187,6 +187,16 @@ int Indexed::save(const char *path, Progress *pg)
     return ok;
 }
 
+void Indexed::color_bytes(int r, int g, int b, unsigned char far *out)
+{
+    out[0] = (unsigned char)nearest(r, g, b, 0);
+}
+
+void Indexed::color_rgb(const unsigned char far *px, int *r, int *g, int *b)
+{
+    *r = pal[px[0]][0]; *g = pal[px[0]][1]; *b = pal[px[0]][2];
+}
+
 int Indexed::palette_count() { return ncolors; }
 
 const unsigned char far *Indexed::palette_rgb() { return &pal[0][0]; }

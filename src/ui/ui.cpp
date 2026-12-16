@@ -1,12 +1,16 @@
 /* ui.cpp - glue: the generic components get their data and behaviour here. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <dos.h>
 #include <dir.h>
 #include "xmem.h"
 #include "gfx.h"
 #include "store.h"
 #include "bitmap.h"
 #include "rgb.h"
+#include "shape.h"
 #include "fx.h"
 #include "import.h"
 #include "ppmout.h"
@@ -31,6 +35,14 @@
 /* the current tool decides what the mouse does on the image */
 #define TOOL_SELECT   0
 #define TOOL_PICK     1
+#define TOOL_PENCIL   2
+#define TOOL_FILL     3
+#define TOOL_SHAPE    4
+
+#define NUM_RADIUS    0
+#define NUM_TOL       1
+#define NUM_POLY      2
+#define NUM_STAR      3
 
 int ui_dirty = 1;
 
@@ -41,16 +53,37 @@ static int  zoom = 0;                               /* -10..10, 0 = 1:1 */
 static long offx = 0, offy = 0;                     /* view offset in screen pixels */
 static int status_visible = 1;
 static int tool = TOOL_SELECT;
+static int brush_r = 3;                             /* pencil radius in pixels */
+static int fill_tol = 0;                            /* fill tolerance, 0..255 */
 static int has_sel = 0;
 static int sel_x0, sel_y0, sel_x1, sel_y1;          /* selection in image coordinates */
 static int dragging = 0, anch_x, anch_y, press_x, press_y, prev_btn = 0;
 static int pick_x = -1, pick_y = -1;
+static int stroke_btn = 0;                          /* 0 = no stroke, 1 = left button, 2 = right button */
+static int stroke_x, stroke_y;
+static unsigned char stroke_px[4];
+static int rg_on = 0, rg_x0, rg_y0, rg_x1, rg_y1;   /* screen rectangle to repaint after a stroke */
 static int quit_flag = 0;
 static int export_kind = EXPORT_NATIVE;
+static int num_kind = NUM_RADIUS;
 static char status[64] = "";
 static char pending_path[16];
 
-static const char *tool_names[] = { "Select", "Eyedropper" };
+/* shapes: 0 = none, 1 = being drawn (button down), 2 = pending: waiting for Enter */
+static int shape_type = SH_ELLIPSE;
+static int poly_sides = 5, star_points = 5;
+static int shape_phase = 0;
+static ShapeSpec shape;                             /* in image coordinates, without outline width */
+static ShapeSpec adj_base;
+static int adj_down = 0, adj_shift = 0;
+static double adj_px, adj_py;
+static int sb_ok = 0, sb_x0, sb_y0, sb_x1, sb_y1;   /* screen rectangle of the pending shape */
+static int pv_fill = 0, cl_x0, cl_y0, cl_x1, cl_y1; /* preview: has fill; clip rectangle (inclusive) */
+static unsigned pv_fill565, pv_out565;
+static Span fspans[SH_MAXSPAN], ospans[SH_MAXSPAN];
+
+static const char *tool_names[] = { "Select", "Eyedropper", "Pencil", "Fill", "Shape" };
+static const char *shape_names[] = { "Ellipse", "Rectangle", "Line", "Polygon", "Star" };
 
 /* colours: RGB 0..255; fill can be "none"; the outline has a width in pixels */
 static int fill_r = 0,   fill_g = 0, fill_b = 0, fill_none = 0;
@@ -87,6 +120,12 @@ static void act_escape(void);        static void act_rotate_left(void);
 static void act_rotate_right(void);  static void act_reload(void);
 static void act_eyedropper(void);    static void act_swap(void);
 static void act_fill_color(void);    static void act_out_color(void);
+static void act_pencil(void);        static void act_fill_tool(void);
+static void act_radius_up(void);     static void act_radius_down(void);
+static void act_brush_radius(void);  static void act_fill_tol(void);
+static void act_shape_ellipse(void); static void act_shape_rect(void);
+static void act_shape_line(void);    static void act_shape_poly(void);
+static void act_shape_star(void);    static void act_shape_apply(void);
 
 static MenuItem file_items[] = {
     { "Import",     "m", act_import },
@@ -109,25 +148,50 @@ static MenuItem tools_items[] = {
     { "Turn pixels right",  "D", act_rot_sel_right }
 };
 static MenuItem paint_items[] = {
-    { "Eyedropper",   "c", act_eyedropper },
-    { "Swap colours", "x", act_swap }
+    { "Pencil",            "n",   act_pencil },
+    { "Fill",              "b",   act_fill_tool },
+    { "Eyedropper",        "c",   act_eyedropper },
+    { "Swap colours",      "x",   act_swap },
+    { "Brush radius...",   "=/-", act_brush_radius },
+    { "Fill tolerance...", "",    act_fill_tol }
+};
+static MenuItem shapes_items[] = {
+    { "Ellipse",    "1", act_shape_ellipse },
+    { "Rectangle",  "2", act_shape_rect },
+    { "Line",       "3", act_shape_line },
+    { "Polygon...", "4", act_shape_poly },
+    { "Star...",    "5", act_shape_star }
 };
 static Menu file_menu("File", file_items, 4);
 static Menu tools_menu("Tools", tools_items, 12);
-static Menu paint_menu("Paint", paint_items, 2);
+static Menu paint_menu("Paint", paint_items, 6);
+static Menu shapes_menu("Shapes", shapes_items, 5);
 
 static const char *help_lines[] = {
     "Menus:   .  File      t  Tools",
     "In File: m Import  , Export  p Export PPM  q Exit",
     "",
-    "Colours:  click the two squares at the top right (fill, outline)",
+    "Tools:    g select   n pencil   b fill   c eyedropper",
+    "          pencil and fill: left button = fill colour,",
+    "          right button = outline colour",
+    "          = / -   brush radius up / down",
+    "",
+    "Shapes:   1 ellipse  2 rectangle  3 line  4 polygon  5 star",
+    "          drag with the left button to draw (Shift: circle,",
+    "          square, straight line); then drag to move it,",
+    "          Shift+drag to turn it; the colours can still be",
+    "          changed. Enter applies the shape, Esc cancels it.",
+    "          While a shape waits, other edits are refused.",
+    "",
+    "Colours:  click the two squares at the top right",
     "          z / Z  fill / outline colour dialog",
     "          x      swap the two colours",
-    "          c      eyedropper: left click = fill, right click = outline",
+    "          eyedropper: left click = fill, right click = outline",
     "",
     "Selection:  g  select tool (drag with the mouse)",
     "            G  select whole image",
     "            Esc  clear selection",
+    "            drawing tools only change pixels inside it",
     "",
     "Effects (selection, or whole image if none):",
     "  u / U  brightness up / down",
@@ -168,12 +232,32 @@ static void begin_action(void)          /* every action closes open drop-downs f
     ui_dirty = 1;
 }
 
+/* 1 = refuse: a shape is waiting for Enter or Esc */
+static int busy(void)
+{
+    if (shape_phase == 0) return 0;
+    set_status("Finish the shape first: Enter = apply, Esc = cancel");
+    return 1;
+}
+
 static void show_result(int r)          /* result of an editing function of Bitmap */
 {
     if (r < 0) set_status(image_error);
     else if (r == 0) set_status("Nothing changed");
     else if (r == 2) set_status("Applied (not enough memory for undo)");
     else set_status("Applied");
+}
+
+static int shift_down(void)             /* BIOS keyboard flags: bit 0 right shift, bit 1 left shift */
+{
+    return (*(unsigned char far *)MK_FP(0x40, 0x17) & 3) != 0;
+}
+
+static int clampd(double v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return (int)v;
 }
 
 /* ---------- colours ---------- */
@@ -274,8 +358,10 @@ static void act_swap(void)
 
 /* ---------- tools ---------- */
 
+/* the eyedropper and the shape tool may be chosen while a shape waits; the others may not */
 static void set_tool(int t, const char *msg)
 {
+    if (t != TOOL_PICK && t != TOOL_SHAPE && busy()) return;
     begin_action();
     tool = t;
     dragging = 0;
@@ -285,6 +371,36 @@ static void set_tool(int t, const char *msg)
 
 static void act_selection(void)  { set_tool(TOOL_SELECT, "Select tool: drag on the image"); }
 static void act_eyedropper(void) { set_tool(TOOL_PICK, "Eyedropper: left click sets fill, right click sets outline"); }
+static void act_pencil(void)     { set_tool(TOOL_PENCIL, "Pencil: left button = fill colour, right button = outline colour"); }
+static void act_fill_tool(void)  { set_tool(TOOL_FILL, "Fill: left button = fill colour, right button = outline colour"); }
+
+static void tool_label(char *buf)
+{
+    if (tool == TOOL_PENCIL) sprintf(buf, "Pencil r=%d", brush_r);
+    else if (tool == TOOL_FILL) sprintf(buf, "Fill tol=%d", fill_tol);
+    else if (tool == TOOL_SHAPE) {
+        if (shape_type == SH_POLY) sprintf(buf, "Polygon %d", poly_sides);
+        else if (shape_type == SH_STAR) sprintf(buf, "Star %d", star_points);
+        else strcpy(buf, shape_names[shape_type]);
+    }
+    else strcpy(buf, tool_names[tool]);
+}
+
+static void act_radius_up(void)
+{
+    char m[40];
+    if (brush_r < 255) brush_r++;
+    sprintf(m, "Brush radius %d", brush_r);
+    set_status(m);
+}
+
+static void act_radius_down(void)
+{
+    char m[40];
+    if (brush_r > 0) brush_r--;
+    sprintf(m, "Brush radius %d", brush_r);
+    set_status(m);
+}
 
 /* ---------- view ---------- */
 
@@ -335,6 +451,16 @@ static void screen_to_image(int sx, int sy, int *ix, int *iy)
     *iy = (int)dy;
 }
 
+/* screen -> continuous image coordinates, not clamped */
+static void screen_to_imgf(int sx, int sy, double *fx, double *fy)
+{
+    long ox, oy;
+    int f = zfactor();
+    view_origin(&ox, &oy);
+    if (zoom >= 0) { *fx = (double)(sx - ox) / f; *fy = (double)(sy - oy) / f; }
+    else           { *fx = (double)(sx - ox) * f; *fy = (double)(sy - oy) * f; }
+}
+
 /* screen -> image pixel, 0 when the point is not over the image */
 static int hit_image(int sx, int sy, int *ix, int *iy)
 {
@@ -363,32 +489,194 @@ static void do_zoom(int delta)
     view_clamp();
 }
 
+/* the area that drawing and effects work on: the selection, or the whole image */
+static void work_area(int *x0, int *y0, int *x1, int *y1)
+{
+    if (has_sel) { *x0 = sel_x0; *y0 = sel_y0; *x1 = sel_x1; *y1 = sel_y1; }
+    else         { *x0 = 0; *y0 = 0; *x1 = img->w - 1; *y1 = img->h - 1; }
+}
+
+/* the same area on the screen (the end is exclusive) */
+static void work_screen_rect(long *a, long *b, long *c, long *d)
+{
+    long ox, oy;
+    int x0, y0, x1, y1, f = zfactor();
+    work_area(&x0, &y0, &x1, &y1);
+    view_origin(&ox, &oy);
+    if (zoom >= 0) {
+        *a = ox + (long)x0 * f;        *b = oy + (long)y0 * f;
+        *c = ox + (long)(x1 + 1) * f;  *d = oy + (long)(y1 + 1) * f;
+    } else {
+        *a = ox + x0 / f;              *b = oy + y0 / f;
+        *c = ox + x1 / f + 1;          *d = oy + y1 / f + 1;
+    }
+}
+
+/* ---------- repainting a part of the canvas ---------- */
+
+/* a screen rectangle (the end is exclusive) is added to the pending region */
+static void region_add_screen(long a, long b, long c, long d)
+{
+    if (a < 0) a = 0;
+    if (c > SCR_W) c = SCR_W;
+    if (b < vp_top()) b = vp_top();
+    if (d > status_y()) d = status_y();
+    if (a >= c || b >= d) return;
+    if (!rg_on) {
+        rg_x0 = (int)a; rg_y0 = (int)b; rg_x1 = (int)c; rg_y1 = (int)d;
+        rg_on = 1;
+    } else {
+        if (a < rg_x0) rg_x0 = (int)a;
+        if (b < rg_y0) rg_y0 = (int)b;
+        if (c > rg_x1) rg_x1 = (int)c;
+        if (d > rg_y1) rg_y1 = (int)d;
+    }
+}
+
+/* the screen rectangle that shows the image rectangle ix0,iy0-ix1,iy1 */
+static void region_add_image(int ix0, int iy0, int ix1, int iy1)
+{
+    long ox, oy;
+    int f = zfactor();
+    view_origin(&ox, &oy);
+    if (zoom >= 0)
+        region_add_screen(ox + (long)ix0 * f, oy + (long)iy0 * f,
+                          ox + (long)(ix1 + 1) * f, oy + (long)(iy1 + 1) * f);
+    else
+        region_add_screen(ox + ix0 / f, oy + iy0 / f, ox + ix1 / f + 1, oy + iy1 / f + 1);
+}
+
+/* ---------- the pending shape on the screen ---------- */
+
+/* the shape in screen coordinates */
+static void screen_spec(ShapeSpec *s)
+{
+    long ox, oy;
+    double sc, t;
+    view_origin(&ox, &oy);
+    sc = (zoom >= 0) ? (double)zfactor() : 1.0 / zfactor();
+    *s = shape;
+    s->cx = ox + shape.cx * sc;
+    s->cy = oy + shape.cy * sc;
+    s->rx = shape.rx * sc;
+    s->ry = shape.ry * sc;
+    t = out_w * sc;
+    if (out_w > 0 && t < 1.0) t = 1.0;                  /* never thinner than a screen pixel */
+    s->thick = t;
+}
+
+/* the screen rectangle that contains the shape (the end is exclusive); 0 = nothing to show */
+static int preview_bbox(int *x0, int *y0, int *x1, int *y1)
+{
+    ShapeSpec s;
+    double a, b, c, d;
+    if (shape_phase == 0) return 0;
+    screen_spec(&s);
+    if (!shape_setup(s)) return 0;
+    shape_bounds(&a, &b, &c, &d);
+    *x0 = clampd(floor(a) - 1, 0, SCR_W);
+    *x1 = clampd(ceil(c) + 2, 0, SCR_W);
+    *y0 = clampd(floor(b) - 1, vp_top(), status_y());
+    *y1 = clampd(ceil(d) + 2, vp_top(), status_y());
+    return (*x0 < *x1 && *y0 < *y1);
+}
+
+/* called after the shape or its position changed: the old and the new place are repainted */
+static void shape_changed(void)
+{
+    int a, b, c, d;
+    if (sb_ok) region_add_screen(sb_x0, sb_y0, sb_x1, sb_y1);
+    sb_ok = preview_bbox(&a, &b, &c, &d);
+    if (sb_ok) {
+        sb_x0 = a; sb_y0 = b; sb_x1 = c; sb_y1 = d;
+        region_add_screen(a, b, c, d);
+    }
+}
+
+/* prepares the drawing of the shape over the canvas; 0 = nothing to draw.
+   y0, y1: the screen rows (inclusive) that the shape may touch inside the clip area */
+static int preview_prepare(int *y0, int *y1)
+{
+    ShapeSpec s;
+    double a, b, c, d;
+    long wa, wb, wc, wd;
+    int lo, hi;
+    if (shape_phase == 0) return 0;
+    screen_spec(&s);
+    if (!shape_setup(s)) return 0;
+    shape_bounds(&a, &b, &c, &d);
+    work_screen_rect(&wa, &wb, &wc, &wd);               /* only the selection (or image) shows the shape */
+    cl_x0 = (wa < 0) ? 0 : (wa > SCR_W ? SCR_W : (int)wa);
+    cl_x1 = ((wc < 0) ? 0 : (wc > SCR_W ? SCR_W : (int)wc)) - 1;
+    cl_y0 = (wb < vp_top()) ? vp_top() : (wb > status_y() ? status_y() : (int)wb);
+    cl_y1 = ((wd < vp_top()) ? vp_top() : (wd > status_y() ? status_y() : (int)wd)) - 1;
+    lo = (b < cl_y0) ? cl_y0 : (b > cl_y1 ? cl_y1 + 1 : (int)floor(b));
+    hi = (d > cl_y1) ? cl_y1 : (d < cl_y0 ? cl_y0 - 1 : (int)ceil(d));
+    if (lo > hi) return 0;
+    *y0 = lo; *y1 = hi;
+    pv_fill = !fill_none;
+    pv_fill565 = rgb565(fill_r, fill_g, fill_b);
+    pv_out565 = rgb565(out_r, out_g, out_b);
+    return 1;
+}
+
+static void ov_span(unsigned *buf, int x0, int n, int a, int b, unsigned color)
+{
+    int k;
+    if (a < x0) a = x0;
+    if (a < cl_x0) a = cl_x0;
+    if (b > x0 + n - 1) b = x0 + n - 1;
+    if (b > cl_x1) b = cl_x1;
+    for (k = a; k <= b; k++) buf[k - x0] = color;
+}
+
+/* paints the shape over the pixels of screen row sy (buf holds the screen pixels x0 .. x0+n-1) */
+static void overlay_row(int sy, int x0, int n, unsigned *buf)
+{
+    int nf, no, i;
+    if (sy < cl_y0 || sy > cl_y1) return;
+    shape_row(sy + 0.5, pv_fill, fspans, &nf, ospans, &no);
+    for (i = 0; i < nf; i++) ov_span(buf, x0, n, fspans[i].x0, fspans[i].x1, pv_fill565);
+    for (i = 0; i < no; i++) ov_span(buf, x0, n, ospans[i].x0, ospans[i].x1, pv_out565);
+}
+
 /* ---------- drawing ---------- */
 
 static unsigned cbuf[SCR_W + 2];        /* one screen row, RGB565 */
+static unsigned obuf[SCR_W + 2];        /* the same row with the shape painted over it */
 static unsigned srcbuf[330];            /* source pixels of one row when zoomed in (at most 322) */
 
-static void draw_canvas(void)
+/* draws the part of the canvas inside the screen rectangle cx0,cy0-cx1,cy1 (exclusive end);
+   full = 1 also paints the background around the image */
+static void draw_canvas(int full, int cx0, int cy0, int cx1, int cy1)
 {
     int top = vp_top(), vh = vp_h(), f = zfactor();
     long ox, oy, sw, sh, rel;
-    int x0, x1, y0, y1, sy, n, k, iy, last_iy = -1, first, count, ix, rep;
+    int ex0, ey0, ex1, ey1, x0, y0, x1, y1, sy, n, k, iy, last_iy = -1, first, count, ix, rep;
+    int pv, pv_y0 = 0, pv_y1 = 0;
 
     view_origin(&ox, &oy);
     sw = scaled(img->w); sh = scaled(img->h);
-    x0 = (ox < 0) ? 0 : (int)ox;
-    x1 = (ox + sw > SCR_W) ? SCR_W : (int)(ox + sw);
-    y0 = (oy < top) ? top : (int)oy;
-    y1 = (oy + sh > top + vh) ? top + vh : (int)(oy + sh);
+    ex0 = (ox < 0) ? 0 : (int)ox;                           /* the image on the screen */
+    ex1 = (ox + sw > SCR_W) ? SCR_W : (int)(ox + sw);
+    ey0 = (oy < top) ? top : (int)oy;
+    ey1 = (oy + sh > top + vh) ? top + vh : (int)(oy + sh);
+
+    if (full) {                                             /* background only where the image is not */
+        if (ex1 <= ex0 || ey1 <= ey0) { gfx_fill(0, top, SCR_W, vh, c_dgray); return; }
+        gfx_fill(0, top, SCR_W, ey0 - top, c_dgray);             /* above */
+        gfx_fill(0, ey1, SCR_W, top + vh - ey1, c_dgray);        /* below */
+        gfx_fill(0, ey0, ex0, ey1 - ey0, c_dgray);               /* left  */
+        gfx_fill(ex1, ey0, SCR_W - ex1, ey1 - ey0, c_dgray);     /* right */
+    }
+    x0 = (ex0 > cx0) ? ex0 : cx0;
+    x1 = (ex1 < cx1) ? ex1 : cx1;
+    y0 = (ey0 > cy0) ? ey0 : cy0;
+    y1 = (ey1 < cy1) ? ey1 : cy1;
     n = x1 - x0;
+    if (n <= 0 || y1 <= y0) return;
 
-    /* background only where the image does not cover it: no full prefill, no flicker */
-    if (n <= 0 || y1 <= y0) { gfx_fill(0, top, SCR_W, vh, c_dgray); return; }
-    gfx_fill(0, top, SCR_W, y0 - top, c_dgray);             /* above */
-    gfx_fill(0, y1, SCR_W, top + vh - y1, c_dgray);         /* below */
-    gfx_fill(0, y0, x0, y1 - y0, c_dgray);                  /* left  */
-    gfx_fill(x1, y0, SCR_W - x1, y1 - y0, c_dgray);         /* right */
-
+    pv = preview_prepare(&pv_y0, &pv_y1);
     for (sy = y0; sy < y1; sy++) {
         iy = (zoom >= 0) ? (int)((sy - oy) / f) : (int)((sy - oy) * f);
         if (iy != last_iy) {                        /* rows of one zoomed pixel are identical */
@@ -410,7 +698,13 @@ static void draw_canvas(void)
                 img->read_row((int)(rel * f), iy, n, f, cbuf);      /* every f-th pixel */
             }
         }
-        gfx_putline(x0, sy, cbuf, n);
+        if (pv && sy >= pv_y0 && sy <= pv_y1) {
+            memcpy(obuf, cbuf, (unsigned)n * 2);            /* cbuf stays clean: rows can repeat */
+            overlay_row(sy, x0, n, obuf);
+            gfx_putline(x0, sy, obuf, n);
+        } else {
+            gfx_putline(x0, sy, cbuf, n);
+        }
     }
 }
 
@@ -458,15 +752,16 @@ static void draw_selection(void)
 
 static void draw_status(void)
 {
-    char buf[200], zs[10], ss[40];
+    char buf[200], zs[10], ss[40], ts[24];
     int l;
     if (zoom == 0) strcpy(zs, "1:1");
     else if (zoom > 0) sprintf(zs, "x%d", zoom + 1);
     else sprintf(zs, "1/%d", 1 - zoom);
     if (has_sel) sprintf(ss, "sel %d,%d-%d,%d", sel_x0, sel_y0, sel_x1, sel_y1);
     else strcpy(ss, "no selection");
-    sprintf(buf, " %s%s %dx%d | %s | %s | %s | %s", img->name, img->ext(), img->w, img->h, zs,
-            tool_names[tool], ss, status);
+    tool_label(ts);
+    sprintf(buf, " %s%s %dx%d | %s | %s%s | %s | %s", img->name, img->ext(), img->w, img->h, zs,
+            ts, shape_phase == 2 ? " *" : "", ss, status);
     l = strlen(buf);
     while (l < COLS) buf[l++] = ' ';                /* pad: opaque text replaces the old fill */
     buf[l] = 0;
@@ -475,15 +770,30 @@ static void draw_status(void)
 
 void ui_draw(void)
 {
+    rg_on = 0;
     if (help.visible) { help.draw(); return; }      /* replaces every other element */
-    draw_canvas();
+    draw_canvas(1, 0, vp_top(), SCR_W, vp_top() + vp_h());
     draw_selection();
+    sb_ok = preview_bbox(&sb_x0, &sb_y0, &sb_x1, &sb_y1);   /* where the shape is now */
     topbar.draw();
     if (status_visible) draw_status();
     if (selector.visible) selector.draw();
     if (input.visible) input.draw();
     if (confirm.visible) confirm.draw();
     if (picker.visible) picker.draw();
+}
+
+int ui_region_pending(void)
+{
+    return rg_on;
+}
+
+void ui_draw_region(void)
+{
+    if (!rg_on) return;
+    draw_canvas(0, rg_x0, rg_y0, rg_x1, rg_y1);
+    draw_selection();                               /* the frame may have been painted over */
+    rg_on = 0;
 }
 
 /* ---------- selection that follows the image ---------- */
@@ -517,7 +827,8 @@ static Bitmap *make_blank(void)
 static void install_image_state(void)
 {
     zoom = 0; offx = offy = 0;
-    has_sel = 0; dragging = 0;
+    has_sel = 0; dragging = 0; stroke_btn = 0;
+    shape_phase = 0; adj_down = 0; sb_ok = 0;
     undo_clear(undo);
     img->prepare_display();
     snap_colors();
@@ -590,6 +901,11 @@ static int name_filter(int ch)      /* letters, digits, _ and - ; a dot is impos
     return 0;
 }
 
+static int digit_filter(int ch)
+{
+    return (ch >= '0' && ch <= '9') ? ch : 0;
+}
+
 static void cap_input(int k)
 {
     int r = input.key(k);
@@ -608,6 +924,38 @@ static void cap_input(int k)
     } else {
         do_save(pending_path);
     }
+}
+
+/* a number typed into the input field: brush radius, fill tolerance, polygon sides, star points */
+static void cap_number(int k)
+{
+    int r = input.key(k), v;
+    char m[48];
+    ui_dirty = 1;
+    if (r == IN_CONTINUE) return;
+    if (r == IN_ACCEPT && input.len == 0) { set_status("Enter a number"); return; }
+    if (r != IN_ACCEPT) { close_modal(); return; }
+
+    v = atoi(input.buf);
+    if (num_kind == NUM_RADIUS || num_kind == NUM_TOL) {
+        if (v > 255) v = 255;
+        if (num_kind == NUM_RADIUS) { brush_r = v; sprintf(m, "Brush radius %d", v); }
+        else                        { fill_tol = v; sprintf(m, "Fill tolerance %d", v); }
+    } else {
+        if (v < 3) v = 3;
+        if (v > 100) v = 100;
+        if (num_kind == NUM_POLY) {
+            poly_sides = v; shape_type = SH_POLY;
+            sprintf(m, "Polygon with %d sides: drag on the image", v);
+        } else {
+            star_points = v; shape_type = SH_STAR;
+            sprintf(m, "Star with %d points: drag on the image", v);
+        }
+        tool = TOOL_SHAPE;
+        dragging = 0;
+    }
+    close_modal();
+    set_status(m);
 }
 
 static void do_reload(void)
@@ -655,6 +1003,7 @@ static void act_import(void)
 {
     struct ffblk ff;
     int done, p;
+    if (busy()) return;
     begin_action();
     selector.clear();
     for (p = 0; import_patterns[p]; p++) {
@@ -668,6 +1017,7 @@ static void act_import(void)
 
 static void act_export(void)
 {
+    if (busy()) return;
     begin_action();
     export_kind = EXPORT_NATIVE;
     input.show("Export as", img->name, 8, img->ext(), name_filter);
@@ -676,6 +1026,7 @@ static void act_export(void)
 
 static void act_export_ppm(void)
 {
+    if (busy()) return;
     begin_action();
     export_kind = EXPORT_PPM;
     input.show("Export PPM as", img->name, 8, ".PPM", name_filter);
@@ -683,6 +1034,26 @@ static void act_export_ppm(void)
 }
 
 static void act_exit(void) { quit_flag = 1; }
+
+static void act_brush_radius(void)
+{
+    char t[8];
+    begin_action();
+    num_kind = NUM_RADIUS;
+    sprintf(t, "%d", brush_r);
+    input.show("Brush radius", t, 3, " px (0-255)", digit_filter);
+    keys.set_capture(cap_number);
+}
+
+static void act_fill_tol(void)
+{
+    char t[8];
+    begin_action();
+    num_kind = NUM_TOL;
+    sprintf(t, "%d", fill_tol);
+    input.show("Fill tolerance", t, 3, " (0-255)", digit_filter);
+    keys.set_capture(cap_number);
+}
 
 static void act_select_all(void)
 {
@@ -692,16 +1063,10 @@ static void act_select_all(void)
     set_status("Whole image selected");
 }
 
-/* the area an effect works on: the selection, or the whole image */
-static void work_area(int *x0, int *y0, int *x1, int *y1)
-{
-    if (has_sel) { *x0 = sel_x0; *y0 = sel_y0; *x1 = sel_x1; *y1 = sel_y1; }
-    else         { *x0 = 0; *y0 = 0; *x1 = img->w - 1; *y1 = img->h - 1; }
-}
-
 static void do_effect(const Effect *fx, int param)
 {
     int x0, y0, x1, y1;
+    if (busy()) return;
     begin_action();
     work_area(&x0, &y0, &x1, &y1);
     show_result(img->apply(fx, param, x0, y0, x1, y1, undo, &progress));
@@ -717,6 +1082,7 @@ static void act_blur(void)          { do_effect(&fx_blur, 0); }
 static void do_flip(int vertical)
 {
     int x0, y0, x1, y1;
+    if (busy()) return;
     begin_action();
     work_area(&x0, &y0, &x1, &y1);
     show_result(img->flip(vertical, x0, y0, x1, y1, undo, &progress));
@@ -728,6 +1094,7 @@ static void act_flip_h(void) { do_flip(0); }
 static void do_rotate_sel(int clockwise)
 {
     int r, nx0, ny0, nx1, ny1;
+    if (busy()) return;
     begin_action();
     if (!has_sel) { set_status("Select an area first (g, or G for the whole image)"); return; }
     r = img->rotate_sel(clockwise, sel_x0, sel_y0, sel_x1, sel_y1, undo, &progress,
@@ -782,6 +1149,7 @@ static void act_help(void)
 static void act_undo(void)
 {
     int ow = img->w, oh = img->h, r, rot = undo.valid ? undo.rot : 0;
+    if (busy()) return;
     begin_action();
     r = undo_apply(*img, undo, &progress);
     if (r < 0) { set_status(image_error); return; }
@@ -797,6 +1165,7 @@ static void act_undo(void)
 static void do_rotate(int clockwise)
 {
     int ok, ow = img->w, oh = img->h;
+    if (busy()) return;
     begin_action();
     ok = img->rotate(clockwise, &progress);
     if (!ok && undo.valid && strcmp(image_error, "Cancelled") != 0) {   /* free the undo backup and try again */
@@ -816,6 +1185,7 @@ static void act_rotate_right(void) { do_rotate(1); }
 
 static void act_reload(void)
 {
+    if (busy()) return;
     begin_action();
     selector.clear();
     selector.add("No - keep");                      /* first item is selected by default */
@@ -838,12 +1208,165 @@ static void act_toggle_status(void)
     view_clamp();
 }
 
+/* ---------- shapes ---------- */
+
+/* the shape that a drag from pixel (ax,ay) to pixel (bx,by) describes */
+static void shape_from_drag(int ax, int ay, int bx, int by, int sh)
+{
+    int dx = bx - ax, dy = by - ay, s, xa, xb, ya, yb;
+
+    shape.type = shape_type;
+    shape.sides = (shape_type == SH_STAR) ? star_points : poly_sides;
+    shape.angle = 0.0;
+    if (shape_type == SH_LINE) {                    /* from the centre of one pixel to the other */
+        if (sh) { if (abs(dx) >= abs(dy)) dy = 0; else dx = 0; }
+        shape.cx = ax + dx / 2.0 + 0.5;
+        shape.cy = ay + dy / 2.0 + 0.5;
+        shape.rx = sqrt((double)dx * dx + (double)dy * dy) / 2.0;
+        shape.ry = 0.0;
+        shape.angle = atan2((double)dy, (double)dx);
+    } else {                                        /* the box of the pixels from A to B, both included */
+        if (sh) {
+            s = (abs(dx) > abs(dy)) ? abs(dx) : abs(dy);
+            dx = (dx < 0) ? -s : s;
+            dy = (dy < 0) ? -s : s;
+        }
+        xa = (ax < ax + dx) ? ax : ax + dx;
+        xb = ((ax > ax + dx) ? ax : ax + dx) + 1;
+        ya = (ay < ay + dy) ? ay : ay + dy;
+        yb = ((ay > ay + dy) ? ay : ay + dy) + 1;
+        shape.cx = (xa + xb) / 2.0;
+        shape.cy = (ya + yb) / 2.0;
+        shape.rx = (xb - xa) / 2.0;
+        shape.ry = (yb - ya) / 2.0;
+    }
+}
+
+static void shape_cancel(const char *msg)
+{
+    if (sb_ok) region_add_screen(sb_x0, sb_y0, sb_x1, sb_y1);
+    sb_ok = 0;
+    shape_phase = 0;
+    adj_down = 0;
+    ui_dirty = 1;
+    set_status(msg);
+}
+
+static void shape_commit(void)
+{
+    int x0, y0, x1, y1, r;
+    unsigned char fpx[4], opx[4];
+    ShapeSpec s = shape;
+
+    s.thick = out_w;
+    work_area(&x0, &y0, &x1, &y1);
+    img->color_bytes(fill_r, fill_g, fill_b, fpx);
+    img->color_bytes(out_r, out_g, out_b, opx);
+    r = img->draw_shape(undo, s, !fill_none, fpx, opx, x0, y0, x1, y1, &progress);
+    shape_phase = 0;
+    adj_down = 0;
+    sb_ok = 0;
+    ui_dirty = 1;
+    if (r < 0) set_status(image_error);
+    else if (r == 0) set_status("Nothing to paint (the shape is outside the area, or fill is None and the width is 0)");
+    else if (r == 2) set_status("Shape applied (not enough memory for undo)");
+    else set_status("Shape applied");
+}
+
+static void act_shape_apply(void)
+{
+    if (shape_phase == 2) shape_commit();
+}
+
 static void act_escape(void)
 {
+    if (shape_phase != 0) { shape_cancel("Shape cancelled"); return; }
     if (topbar.open_menu()) { begin_action(); return; }
     begin_action();
     has_sel = 0; dragging = 0;
     set_status("Selection cleared");
+}
+
+/* chooses a shape type. While a shape waits, only the same type resumes it. */
+static void select_shape(int type)
+{
+    char t[8];
+    begin_action();
+    if (shape_phase != 0) {
+        if (type == shape_type) {
+            tool = TOOL_SHAPE;
+            set_status("Drag to move the shape, Shift+drag to turn it, Enter = apply");
+        } else {
+            busy();
+        }
+        return;
+    }
+    if (type == SH_POLY || type == SH_STAR) {       /* these ask for the number of sides first */
+        num_kind = (type == SH_POLY) ? NUM_POLY : NUM_STAR;
+        sprintf(t, "%d", type == SH_POLY ? poly_sides : star_points);
+        input.show(type == SH_POLY ? "Polygon sides" : "Star points", t, 3, " (3-100)", digit_filter);
+        keys.set_capture(cap_number);
+        return;
+    }
+    shape_type = type;
+    tool = TOOL_SHAPE;
+    dragging = 0;
+    set_status("Drag on the image to draw (Shift: circle / square / straight line)");
+}
+
+static void act_shape_ellipse(void) { select_shape(SH_ELLIPSE); }
+static void act_shape_rect(void)    { select_shape(SH_RECT); }
+static void act_shape_line(void)    { select_shape(SH_LINE); }
+static void act_shape_poly(void)    { select_shape(SH_POLY); }
+static void act_shape_star(void)    { select_shape(SH_STAR); }
+
+/* mouse handling of the shape tool */
+static void shape_mouse(int x, int y, int pressed, int left, int in_view)
+{
+    int ix, iy, sh = shift_down();
+    double fx, fy, a0, a1;
+
+    if (shape_phase == 0) {
+        if (pressed && in_view) {
+            screen_to_image(x, y, &anch_x, &anch_y);
+            shape_phase = 1;
+            adj_down = 0;
+            shape_from_drag(anch_x, anch_y, anch_x, anch_y, sh);
+            shape_changed();
+        }
+    } else if (shape_phase == 1) {                  /* the button is down: the shape is being drawn */
+        screen_to_image(x, y, &ix, &iy);
+        if (left) {
+            shape_from_drag(anch_x, anch_y, ix, iy, sh);
+            shape_changed();
+        } else if (ix == anch_x && iy == anch_y) {
+            shape_cancel("No shape: drag to draw one");
+        } else {
+            shape_phase = 2;
+            adj_down = 0;
+            ui_dirty = 1;
+            set_status("Drag = move, Shift+drag = turn, Enter = apply, Esc = cancel");
+        }
+    } else {                                        /* waiting for Enter: drag moves, Shift+drag turns */
+        screen_to_imgf(x, y, &fx, &fy);
+        if (pressed && in_view) {
+            adj_down = 1; adj_shift = sh; adj_base = shape; adj_px = fx; adj_py = fy;
+        } else if (adj_down && left) {
+            if (sh != adj_shift) {                  /* Shift was pressed or released: start from here */
+                adj_shift = sh; adj_base = shape; adj_px = fx; adj_py = fy;
+            }
+            if (sh) {
+                a0 = atan2(adj_py - adj_base.cy, adj_px - adj_base.cx);
+                a1 = atan2(fy - adj_base.cy, fx - adj_base.cx);
+                shape.angle = adj_base.angle + (a1 - a0);
+            } else {
+                shape.cx = adj_base.cx + (fx - adj_px);
+                shape.cy = adj_base.cy + (fy - adj_py);
+            }
+            shape_changed();
+        }
+        if (!left) adj_down = 0;
+    }
 }
 
 /* ---------- menu hook: m , p q only work while the File menu is open ---------- */
@@ -856,7 +1379,7 @@ static void file_hook(Menu *, int is_open)
     keys.set_action('q', is_open ? act_exit : noop);
 }
 
-/* ---------- eyedropper ---------- */
+/* ---------- eyedropper, pencil and fill ---------- */
 
 static void pick_color(int sx, int sy, int to_outline)
 {
@@ -870,6 +1393,63 @@ static void pick_color(int sx, int sy, int to_outline)
     sync_chips();
     sprintf(msg, "%s colour #%02X%02X%02X", to_outline ? "Outline" : "Fill", px[0], px[1], px[2]);
     set_status(msg);
+}
+
+/* the colour of a mouse button (1 = left = fill, 2 = right = outline); 0 when there is none to paint with */
+static int button_color(int btn, int *r, int *g, int *b)
+{
+    if (btn == 1) {
+        if (fill_none) { set_status("The fill colour is None: pick a colour first"); return 0; }
+        *r = fill_r; *g = fill_g; *b = fill_b;
+    } else {
+        *r = out_r; *g = out_g; *b = out_b;
+    }
+    return 1;
+}
+
+static int begin_stroke(int btn, int sx, int sy)
+{
+    int ix, iy, r, g, b, x0, y0, x1, y1, bx0, by0, bx1, by1;
+    if (!button_color(btn, &r, &g, &b)) return 0;
+    if (!hit_image(sx, sy, &ix, &iy)) return 0;
+    img->color_bytes(r, g, b, stroke_px);
+    work_area(&x0, &y0, &x1, &y1);
+    img->stroke_begin(undo);                        /* a stroke without undo is still drawn */
+    stroke_btn = btn;
+    stroke_x = ix; stroke_y = iy;
+    if (img->disc(undo, ix, iy, brush_r, stroke_px, x0, y0, x1, y1, &bx0, &by0, &bx1, &by1))
+        region_add_image(bx0, by0, bx1, by1);
+    return 1;
+}
+
+static void continue_stroke(int sx, int sy)
+{
+    int ix, iy, x0, y0, x1, y1, bx0, by0, bx1, by1;
+    screen_to_image(sx, sy, &ix, &iy);
+    if (ix == stroke_x && iy == stroke_y) return;
+    work_area(&x0, &y0, &x1, &y1);
+    if (img->stroke_line(undo, stroke_x, stroke_y, ix, iy, brush_r, stroke_px,
+                         x0, y0, x1, y1, &bx0, &by0, &bx1, &by1))
+        region_add_image(bx0, by0, bx1, by1);
+    stroke_x = ix; stroke_y = iy;
+}
+
+static void end_stroke(void)
+{
+    int ok = img->stroke_end(undo);
+    stroke_btn = 0;
+    set_status(ok ? "Stroke painted" : "Stroke painted (it cannot be undone: too much of the image changed)");
+}
+
+static void do_flood(int btn, int sx, int sy)
+{
+    int ix, iy, r, g, b, x0, y0, x1, y1;
+    unsigned char px[4];
+    if (!button_color(btn, &r, &g, &b)) return;
+    if (!hit_image(sx, sy, &ix, &iy)) return;
+    img->color_bytes(r, g, b, px);
+    work_area(&x0, &y0, &x1, &y1);
+    show_result(img->flood(undo, ix, iy, px, fill_tol, x0, y0, x1, y1, &progress));
 }
 
 /* ---------- init / input ---------- */
@@ -892,14 +1472,20 @@ int ui_init(void)
     topbar.add(&file_menu);
     topbar.add(&tools_menu);
     topbar.add(&paint_menu);
+    topbar.add(&shapes_menu);
     topbar.add_chip(&fill_chip);
     topbar.add_chip(&out_chip);
 
     keys.add('.', act_menu_file);   keys.add('t', act_menu_tools);
     keys.add('m', noop);            keys.add(',', noop);            keys.add('q', noop);
     keys.add('g', act_selection);   keys.add('G', act_select_all);
+    keys.add('n', act_pencil);      keys.add('b', act_fill_tool);
     keys.add('c', act_eyedropper);  keys.add('x', act_swap);
     keys.add('z', act_fill_color);  keys.add('Z', act_out_color);
+    keys.add('=', act_radius_up);   keys.add('-', act_radius_down);
+    keys.add('1', act_shape_ellipse); keys.add('2', act_shape_rect);
+    keys.add('3', act_shape_line);  keys.add('4', act_shape_poly);
+    keys.add('5', act_shape_star);  keys.add(13, act_shape_apply);
     keys.add('u', act_bright_up);   keys.add('U', act_bright_down);
     keys.add('i', act_contrast_up); keys.add('I', act_contrast_down);
     keys.add('o', act_invert);      keys.add('p', act_blur);
@@ -937,7 +1523,7 @@ void ui_key(int key)
 void ui_mouse(int x, int y, int buttons)
 {
     int left = buttons & 1, right = (buttons & 2) != 0, pressed, rpressed, released, any_pressed;
-    int ix, iy, a0, b0, a1, b1, r;
+    int ix, iy, a0, b0, a1, b1, r, in_view;
 
     pressed = left && !(prev_btn & 1);
     rpressed = right && !(prev_btn & 2);
@@ -958,9 +1544,10 @@ void ui_mouse(int x, int y, int buttons)
     if (selector.visible || input.visible || confirm.visible) return;
 
     if (pressed && topbar.click(x, y)) { ui_dirty = 1; return; }
+    in_view = (y >= vp_top() && y < status_y());
 
     if (tool == TOOL_SELECT) {
-        if (pressed && y >= vp_top() && y < status_y()) {
+        if (pressed && in_view) {
             screen_to_image(x, y, &anch_x, &anch_y);
             press_x = x; press_y = y;
             dragging = 1; has_sel = 1;
@@ -981,11 +1568,24 @@ void ui_mouse(int x, int y, int buttons)
             }
         }
     } else if (tool == TOOL_PICK) {
-        if ((left || right) && y >= vp_top() && y < status_y() &&
-            (pressed || rpressed || x != pick_x || y != pick_y)) {
+        if ((left || right) && in_view && (pressed || rpressed || x != pick_x || y != pick_y)) {
             pick_x = x; pick_y = y;
             pick_color(x, y, right);                /* the right button picks the outline colour */
         }
         if (!left && !right) pick_x = pick_y = -1;
+    } else if (tool == TOOL_PENCIL) {
+        if (stroke_btn == 0) {
+            if (in_view && pressed) begin_stroke(1, x, y);
+            else if (in_view && rpressed) begin_stroke(2, x, y);
+        } else if ((stroke_btn == 1 && !left) || (stroke_btn == 2 && !right)) {
+            end_stroke();
+        } else {
+            continue_stroke(x, y);
+        }
+    } else if (tool == TOOL_FILL) {
+        if (in_view && pressed) do_flood(1, x, y);
+        else if (in_view && rpressed) do_flood(2, x, y);
+    } else if (tool == TOOL_SHAPE) {
+        shape_mouse(x, y, pressed, left, in_view);
     }
 }

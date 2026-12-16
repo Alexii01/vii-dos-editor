@@ -214,12 +214,13 @@ int store_reverse_row(unsigned handle, int iw, int bpp, int x0, int y, int w)
 
 void undo_init(Undo &u)
 {
-    u.valid = 0; u.handle = 0; u.rot = 0; u.x = u.y = u.w = u.h = 0;
+    memset(&u, 0, sizeof(Undo));
 }
 
 void undo_clear(Undo &u)
 {
     store_free(u.handle);
+    if (u.map) farfree(u.map);
     undo_init(u);
 }
 
@@ -251,4 +252,95 @@ void store_restore_rect(const Undo &u, unsigned dst, int iw, int bpp)
     for (y = 0; y < u.h; y++)
         store_copy(dst, ((unsigned long)(u.y + y) * iw + u.x) * bpp,
                    u.handle, (unsigned long)y * u.w * bpp, (unsigned long)u.w * bpp);
+}
+
+/* ---------- tile backup for strokes and fills ---------- */
+
+#define TILE_UNDO_BUDGET 6000000UL      /* most bytes of saved tiles per stroke */
+
+int store_tiles_begin(Undo &u, int iw, int ih, int bpp)
+{
+    unsigned long ntiles, slotbytes, slots;
+
+    undo_clear(u);
+    u.tcols = (iw + STORE_TILE - 1) / STORE_TILE;
+    ntiles = (unsigned long)u.tcols * (unsigned long)((ih + STORE_TILE - 1) / STORE_TILE);
+    if (ntiles > 30000UL) return 0;
+    slotbytes = (unsigned long)STORE_TILE * STORE_TILE * bpp;
+    slots = TILE_UNDO_BUDGET / slotbytes;
+    if (slots > ntiles) slots = ntiles;
+    if (slots < 1) slots = 1;
+    while (slots >= 1) {                            /* shrink the budget until it fits */
+        u.handle = store_alloc(slots * slotbytes);
+        if (u.handle) break;
+        slots /= 2;
+    }
+    if (!u.handle) return 0;
+    u.map = (unsigned far *)farmalloc(ntiles * 2UL);
+    if (!u.map) { store_free(u.handle); u.handle = 0; return 0; }
+    memset(u.map, 0, (size_t)(ntiles * 2UL));
+    u.tiled = 1;
+    u.nslots = (unsigned)slots;
+    u.used = 0;
+    u.lost = 0;
+    u.iw = iw; u.ih = ih; u.bpp = bpp;
+    return 1;
+}
+
+/* saves the tiles that the rectangle x0,y0-x1,y1 touches, unless they are saved already */
+void store_tiles_touch(Undo &u, unsigned src, int x0, int y0, int x1, int y1)
+{
+    int tx, ty, r, tw, th;
+    unsigned idx;
+    unsigned long slotbytes = (unsigned long)STORE_TILE * STORE_TILE * u.bpp;
+
+    for (ty = y0 / STORE_TILE; ty <= y1 / STORE_TILE; ty++)
+        for (tx = x0 / STORE_TILE; tx <= x1 / STORE_TILE; tx++) {
+            idx = (unsigned)(ty * u.tcols + tx);
+            if (u.map[idx]) continue;
+            if (u.used >= u.nslots) { u.lost = 1; continue; }
+            tw = u.iw - tx * STORE_TILE;
+            if (tw > STORE_TILE) tw = STORE_TILE;
+            th = u.ih - ty * STORE_TILE;
+            if (th > STORE_TILE) th = STORE_TILE;
+            for (r = 0; r < th; r++)
+                if (!store_copy(u.handle,
+                                (unsigned long)u.used * slotbytes + (unsigned long)r * STORE_TILE * u.bpp,
+                                src, ((unsigned long)(ty * STORE_TILE + r) * u.iw + tx * STORE_TILE) * u.bpp,
+                                (unsigned long)tw * u.bpp)) {
+                    u.lost = 1;
+                    return;
+                }
+            u.used++;
+            u.map[idx] = u.used;                    /* slot number + 1 */
+        }
+}
+
+void store_tiles_restore(const Undo &u, unsigned dst)
+{
+    int tx, ty, r, tw, th, rows = (u.ih + STORE_TILE - 1) / STORE_TILE;
+    unsigned idx;
+    unsigned long slotbytes = (unsigned long)STORE_TILE * STORE_TILE * u.bpp;
+
+    for (ty = 0; ty < rows; ty++)
+        for (tx = 0; tx < u.tcols; tx++) {
+            idx = (unsigned)(ty * u.tcols + tx);
+            if (!u.map[idx]) continue;
+            tw = u.iw - tx * STORE_TILE;
+            if (tw > STORE_TILE) tw = STORE_TILE;
+            th = u.ih - ty * STORE_TILE;
+            if (th > STORE_TILE) th = STORE_TILE;
+            for (r = 0; r < th; r++)
+                store_copy(dst, ((unsigned long)(ty * STORE_TILE + r) * u.iw + tx * STORE_TILE) * u.bpp,
+                           u.handle,
+                           (unsigned long)(u.map[idx] - 1) * slotbytes + (unsigned long)r * STORE_TILE * u.bpp,
+                           (unsigned long)tw * u.bpp);
+        }
+}
+
+int store_tiles_finish(Undo &u)
+{
+    if (u.used == 0 || u.lost) { undo_clear(u); return 0; }
+    u.valid = 1;
+    return 1;
 }

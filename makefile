@@ -11,15 +11,16 @@ HDRS = src\gfx.h src\dosint.h src\xmem.h src\compat.h \
        src\repr\store.h src\repr\bitmap.h src\repr\indexed.h src\repr\le.h \
        src\repr\fx\fx.h src\import\import.h src\import\bmp.h \
 	   src\pix.h src\repr\rgb.h src\import\ppm.h src\export\ppmout.h \
-	   src\repr\fx\blur.h src\ui\field.h src\ui\clrpick.h
+	   src\repr\fx\blur.h src\ui\field.h src\ui\clrpick.h src\repr\shape.h
 
 OBJS = obj\main.obj obj\gfx.obj obj\mem.obj \
        obj\ui.obj obj\keys.obj obj\menus.obj obj\topbar.obj obj\popup.obj \
        obj\selector.obj obj\inputfld.obj obj\progress.obj \
-       obj\store.obj obj\bitmap.obj obj\indexed.obj \
+       obj\store.obj obj\bitmap.obj obj\paint.obj obj\indexed.obj \
        obj\bright.obj obj\contrast.obj obj\invert.obj \
        obj\import.obj obj\bmp.obj obj\pix.obj obj\rgb.obj \
-	   obj\ppm.obj obj\ppmout.obj obj\blur.obj obj\field.obj obj\clrpick.obj
+	   obj\ppm.obj obj\ppmout.obj obj\blur.obj obj\field.obj obj\clrpick.obj \
+	   obj\shape.obj
 
 build\editor.exe: $(OBJS)
     echo $(LIBDIR)\c0l.obj+> link.rsp
@@ -48,6 +49,8 @@ build\editor.exe: $(OBJS)
     echo obj\blur.obj+>> link.rsp
 	echo obj\field.obj+>> link.rsp
     echo obj\clrpick.obj+>> link.rsp
+	echo obj\paint.obj+>> link.rsp
+    echo obj\shape.obj+>> link.rsp
     echo obj\bmp.obj>> link.rsp
     echo build\editor.exe>> link.rsp
     echo nul>> link.rsp
@@ -119,6 +122,11 @@ obj\bitmap.obj: src\repr\bitmap.cpp $(HDRS)
     copy bitmap.obj obj > nul
     del bitmap.obj
 
+obj\paint.obj: src\repr\paint.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\repr\paint.cpp
+    copy paint.obj obj > nul
+    del paint.obj
+
 obj\indexed.obj: src\repr\indexed.cpp $(HDRS)
     tcc -c $(CFLAGS) src\repr\indexed.cpp
     copy indexed.obj obj > nul
@@ -176,6 +184,11 @@ obj\clrpick.obj: src\ui\clrpick.cpp $(HDRS)
     tcc -c $(CFLAGS) src\ui\clrpick.cpp
     copy clrpick.obj obj > nul
     del clrpick.obj
+
+obj\shape.obj: src\repr\shape.cpp $(HDRS)
+    tcc -c $(CFLAGS) src\repr\shape.cpp
+    copy shape.obj obj > nul
+    del shape.obj
 
 obj\bmp.obj: src\import\bmp.cpp $(HDRS)
     tcc -c $(CFLAGS) src\import\bmp.cpp

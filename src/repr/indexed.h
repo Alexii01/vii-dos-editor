@@ -23,6 +23,8 @@ public:
                           const unsigned char far *b, unsigned char far *out, int n);
     virtual int  palette_count();
     virtual const unsigned char far *palette_rgb();
+    virtual void color_bytes(int r, int g, int b, unsigned char far *out);
+    virtual void color_rgb(const unsigned char far *px, int *r, int *g, int *b);
 
 private:
     int nearest(int r, int g, int b, int prefer);
